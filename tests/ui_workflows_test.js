@@ -55,6 +55,20 @@ assert.equal(s.examHistoryOpen, false, '搜索不能修改正常浏览的历史�
 s.filters.exams = '';
 assert.ok(t.renderExams().includes('<details class="ended-exams">'));
 
+// Unarranged exams render in their own section without displacing "下一场考试",
+// and cached `examSlot` renders even when `session` is absent.
+s.data.exams = [
+  { ...exam('考试甲', '16'), examSlot: '第5场', unarranged: false },
+  { name: '未排考课程', code: 'A999', teacher: '张老师', type: '期末考试', date: '未排考',
+    dateDay: '', dateMonth: '', weekday: '', time: '时间待发布', place: '考场待发布',
+    seat: '', status: '未排考', countdown: '等待排考', sortKey: 0, unarranged: true },
+  exam('历史考试', '02', '已结束')
+];
+html = t.renderExams();
+assert.ok(html.includes('下一场考试') && html.indexOf('考试甲') < html.indexOf('未排考考试'));
+assert.ok(html.includes('第5场'));
+assert.ok(html.includes('未排考考试') && html.includes('未排考课程'));
+
 // Time boundaries, all-day events and incomplete clocks must not be guessed.
 s.campus.code = 'hunnan';
 const timed = { startTime: '10:00', endTime: '11:00' };
@@ -96,7 +110,9 @@ assert.ok(html.includes('累计结果尚不完整'), '部分学期失败不能�
 assert.ok(html.includes('2026-2027学年秋季学期'), '列表查询范围应直接可见');
 
 s.view = 'personal';
-s.calendar.firstWeekStart = '2026-08-30';
+const nowRef = new Date();
+const recentSunday = new Date(nowRef.getFullYear(), nowRef.getMonth(), nowRef.getDate() - nowRef.getDay() - 7);
+s.calendar.firstWeekStart = `${recentSunday.getFullYear()}-${String(recentSunday.getMonth() + 1).padStart(2, '0')}-${String(recentSunday.getDate()).padStart(2, '0')}`;
 s.data.courses = [{ name: '测试课程', code: 'TEST', weeks: '1-16周', weekday: '周一', section: '3-4节',
   location: '测试楼 A201', teacher: '测试教师', credit: '3', requirement: '必修', assessment: '考试', raw: { kept: '原始字段' } }];
 s.scheduleDisplay.personal = 'week';

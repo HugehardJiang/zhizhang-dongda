@@ -360,6 +360,12 @@ assert.ok(dashboardCss.includes('.notice { display: none; }'));
 assert.ok(dashboardCss.includes('bottom: calc(64px + env(safe-area-inset-bottom) + 10px)'));
 assert.ok(!dashboardCss.includes('.toast-region { top: calc(var(--toolbar-height) + 10px)'));
 assert.ok(dashboardCss.includes('.android-shell.has-modal .page-wrap { overflow: hidden; overscroll-behavior: none; }'));
+const cssWithoutComments = dashboardCss.replace(/\/\*[\s\S]*?\*\//g, '');
+for (const [, selector, body] of cssWithoutComments.matchAll(/([^{}@]+)\{([^{}]*)\}/g)) {
+  if (/\.page-wrap\b/.test(selector)) {
+    assert.doesNotMatch(body, /\bcontain\s*:\s*[^;]*(layout|paint|strict|content)/i);
+  }
+}
 assert.ok(dashboardCss.includes('.mobile-nav-indicator'));
 assert.ok(dashboardCss.includes('min-height: 112px'));
 assert.ok(!/android-shell \.android-ecode-placeholder \{[^}]*min-height: 104px/.test(dashboardCss));

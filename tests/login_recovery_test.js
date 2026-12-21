@@ -47,11 +47,11 @@ context.state.connected=true;context.__androidLoginStatus('ready','');
 assert.equal(persistentCard.dataset.sessionKind,'ready');
 assert.equal(renders,beforeProgress,'streaming progress does not reconstruct page content');
 assert.equal(slotWrites,0,'existing footer nodes survive login success');
-for(const view of ['overview','personal','scores','exams']){
- context.state.view=view;context.syncAndroidLoginEntry();assert.equal(slot.hidden,false,view+' has the shared session footer');
+context.state.view='overview';context.syncAndroidLoginEntry();assert.equal(slot.hidden,false,'overview has the single shared session footer');
+for(const view of ['personal','scores','exams','settings']){
+ context.state.view=view;context.syncAndroidLoginEntry();assert.equal(slot.hidden,true,view+' reuses home session data without repeating session card');
 }
-context.state.view='settings';context.syncAndroidLoginEntry();assert.equal(slot.hidden,true);
-context.state.view='scores';context.state.loading=true;
+context.state.view='overview';context.state.loading=true;
 context.updateAndroidSyncProgress('考试安排已读取，继续同步…',5,7);
 assert.equal(nodes.get('count').textContent,'5 / 7');
 assert.equal(nodes.get('progress').textContent,'考试安排已读取，继续同步…');

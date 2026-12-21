@@ -38,6 +38,8 @@ const WEBVPN_TARGET_MARKER = "vpn-12-o1-jwxt.neu.edu.cn";
 let JWPUB_API_ROOT = `${PORTAL_URL}/jwapp/sys/jwpubapp`;
 let SCORE_API_ROOT = `${PORTAL_URL}/jwapp/sys/cjzhcxapp`;
 let SCORE_CONTEXT_ROOT = `${PORTAL_URL}/jwapp/sys/cjzhcxapp/*default`;
+let EXAM_API_ROOT = `${PORTAL_URL}/jwapp/sys/wdkwapp`;
+let EXAM_CONTEXT_ROOT = `${PORTAL_URL}/jwapp/sys/wdkwapp/*default`;
 let PYFA_API_ROOT = `${PORTAL_URL}/jwapp/sys/pyfagl`;
 let PYFA_CONTEXT_ROOT = `${PORTAL_URL}/jwapp/sys/pyfagl/*default`;
 // 培养方案模块和课表模块使用不同的 WebVPN 目标标记。
@@ -92,9 +94,31 @@ const CAMPUS_HEADER_HIDDEN_AT_TOP = "HIDDEN_AT_TOP";
 const CAMPUS_HEADER_HIDE_SCROLL_TOP = 56;
 const CAMPUS_HEADER_REVEAL_PULL_DISTANCE = 64;
 const TOAST_SETTING_KEY = "zhizhang.toastNotifications";
+const THEME_MODE_SETTING_KEY = "zhizhang.themeMode.v1";
 const CURRENT_TERM_SETTING_KEY = "zhizhang.currentTerm.v1";
 const CAMPUS_SETTING_KEY = "zhizhang.campus.v1";
 const SCORE_REMINDER_STORAGE_PREFIX = "zhizhang.scoreReminder.v1";
+const EXAM_REMINDER_STORAGE_PREFIX = "zhizhang.examReminder.v1";
+const MOOC_ORIGIN = "https://www.icourse163.org";
+const MOOC_HOME_URL = "https://www.icourse163.org/home.htm";
+const MOOC_LOGIN_URL = "https://www.icourse163.org/member/login.htm";
+const MOOC_CACHE_STORAGE_KEY = "zhizhang.moocCache.v1";
+const MOOC_REMINDER_STORAGE_PREFIX = "zhizhang.moocReminder.v1";
+const MOOC_MANUAL_DONE_STORAGE_PREFIX = "zhizhang.moocManualDone.v1";
+const MOOC_AUTH_SALT = "fu2s2kxcswgn5hqanx7asmlogyr5wu29";
+const MOOC_REMIND_2D_WINDOW_MS = 48 * 3600 * 1000;
+const MOOC_REMIND_1D_WINDOW_MS = 24 * 3600 * 1000;
+const MOOC_URGENT_WINDOW_MS = MOOC_REMIND_2D_WINDOW_MS;
+const MOOC_PEER_URGENT_WINDOW_MS = MOOC_REMIND_2D_WINDOW_MS;
+const MOOC_INITIAL_URGENT_WINDOW_MS = 72 * 3600 * 1000;
+const MOOC_READ_ONLY_PATHS = new Set([
+  "/home.htm",
+  "/web/j/memberBean.getUserInfoWithCreate.rpc",
+  "/web/j/learnerCourseRpcBean.getMyLearnedCoursePanelList.rpc",
+  "/web/j/courseBean.getLastLearnedMocTermDto.rpc",
+  "/web/j/mocQuizRpcBean.getOpenQuizInfo.rpc",
+  "/web/j/mocQuizRpcBean.getOpenHomeworkInfo.rpc"
+]);
 const TOAST_CATEGORY_ESSENTIAL = "essential";
 const WEBVPN_COMPAT_KEY = "b0A58a69394ce73@";
 const WEBVPN_AES_SBOX = new Uint8Array([
@@ -155,6 +179,99 @@ function writeStoredSetting(key, value) {
   }
 }
 
+function normalizeThemeMode(value) {
+  const raw = String(value || "").trim().toLowerCase();
+  if (raw === "light" || raw === "dark") return raw;
+  return "system";
+}
+
+function readThemeMode() {
+  return normalizeThemeMode(readStoredSetting(THEME_MODE_SETTING_KEY, "system"));
+}
+
+function systemPrefersDark() {
+  return typeof globalThis.matchMedia === "function"
+    && Boolean(globalThis.matchMedia("(prefers-color-scheme: dark)")?.matches);
+}
+
+function effectiveThemeMode(mode = readThemeMode()) {
+  const normalized = normalizeThemeMode(mode);
+  if (normalized === "light" || normalized === "dark") return normalized;
+  return systemPrefersDark() ? "dark" : "light";
+}
+
+function syncThemeSwitchButton(mode = readThemeMode(), effective = effectiveThemeMode(mode)) {
+  const btn = document.getElementById("themeSwitchButton");
+  if (!btn) return;
+  if (btn.dataset) {
+    btn.dataset.themeMode = mode;
+    btn.dataset.effectiveTheme = effective;
+  }
+  const modeLabel = mode === "system"
+    ? `跟随系统（当前${effective === "dark" ? "深色" : "浅色"}）`
+    : effective === "dark" ? "深色模式" : "浅色模式";
+  btn.setAttribute?.("aria-label", `切换外观主题：${modeLabel}`);
+  btn.title = `外观：${modeLabel}`;
+}
+
+function applyThemeMode(mode = readThemeMode(), { syncNative = true } = {}) {
+  const normalized = normalizeThemeMode(mode);
+  const root = document.documentElement;
+  if (root) {
+    if (normalized === "system") {
+      if (root.dataset) delete root.dataset.theme;
+      root.removeAttribute?.("data-theme");
+    } else {
+      if (root.dataset) root.dataset.theme = normalized;
+      root.setAttribute?.("data-theme", normalized);
+    }
+  }
+  const effective = effectiveThemeMode(normalized);
+  if (syncNative) {
+    try { globalThis.AndroidApi?.setThemeMode?.(normalized); } catch { /* older shell */ }
+  }
+  syncThemeSwitchButton(normalized, effective);
+  return effective;
+}
+
+function setThemeMode(nextMode, sourceEl = null) {
+  const normalized = normalizeThemeMode(nextMode);
+  writeStoredSetting(THEME_MODE_SETTING_KEY, normalized === "system" ? "" : normalized);
+  const applyAll = () => {
+    applyThemeMode(normalized);
+    if (state.view === "settings") render();
+  };
+  const root = document.documentElement;
+  const triggerEl = sourceEl || document.getElementById("themeSwitchButton");
+  if (interfaceMotionEnabled() && typeof document.startViewTransition === "function" && root?.setAttribute) {
+    const rect = triggerEl?.getBoundingClientRect?.();
+    const vw = Number(globalThis.innerWidth) || 1280;
+    const vh = Number(globalThis.innerHeight) || 720;
+    const x = rect && rect.width ? rect.left + rect.width / 2 : vw - 36;
+    const y = rect && rect.height ? rect.top + rect.height / 2 : 28;
+    const r = Math.hypot(Math.max(x, vw - x), Math.max(y, vh - y));
+    root.style?.setProperty?.("--theme-reveal-x", `${x.toFixed(1)}px`);
+    root.style?.setProperty?.("--theme-reveal-y", `${y.toFixed(1)}px`);
+    root.style?.setProperty?.("--theme-reveal-r", `${Math.ceil(r)}px`);
+    root.setAttribute("data-theme-reveal", "1");
+    try {
+      const transition = document.startViewTransition(() => applyAll());
+      Promise.resolve(transition?.finished).finally(() => {
+        root.removeAttribute("data-theme-reveal");
+      });
+      return;
+    } catch {
+      root.removeAttribute("data-theme-reveal");
+    }
+  }
+  applyAll();
+}
+
+function toggleThemeSwitch(sourceEl = null) {
+  const next = effectiveThemeMode() === "dark" ? "light" : "dark";
+  setThemeMode(next, sourceEl);
+}
+
 function normalizeAccessNetworkMode(value) {
   const mode = String(value || "").trim();
   if (mode === ACCESS_NETWORK_CAMPUS || mode === ACCESS_NETWORK_WEBVPN) return mode;
@@ -184,6 +301,8 @@ function applyAccessNetworkResolved(resolved) {
   JWPUB_API_ROOT = `${PORTAL_URL}/jwapp/sys/jwpubapp`;
   SCORE_API_ROOT = `${PORTAL_URL}/jwapp/sys/cjzhcxapp`;
   SCORE_CONTEXT_ROOT = `${PORTAL_URL}/jwapp/sys/cjzhcxapp/*default`;
+  EXAM_API_ROOT = `${PORTAL_URL}/jwapp/sys/wdkwapp`;
+  EXAM_CONTEXT_ROOT = `${PORTAL_URL}/jwapp/sys/wdkwapp/*default`;
   PYFA_API_ROOT = `${PORTAL_URL}/jwapp/sys/pyfagl`;
   PYFA_CONTEXT_ROOT = `${PORTAL_URL}/jwapp/sys/pyfagl/*default`;
   COURSE_OUTLINE_API_ROOT = `${PORTAL_URL}/jwapp/sys/kccx`;
@@ -696,10 +815,44 @@ const state = {
   settingsUi: { schedule: null, connection: false, display: false, data: false },
   examHistoryOpen: false,
   scoreDetail: null,
+  confirmDialog: null,
   // 只在内存里保存尚未确认的成绩明细；本地持久化仅保存不可逆指纹，
   // 并按学号与学期双重隔离，避免切换历史学期时交叉提醒。
   scoreReminder: {
     pendingByScope: {}
+  },
+  examReminder: {
+    pendingByScope: {}
+  },
+  mooc: {
+    loading: false,
+    loaded: false,
+    loggedIn: false,
+    authRequired: false,
+    memberId: "",
+    error: "",
+    updatedAt: "",
+    fromCache: false,
+    courses: [],
+    tasks: [],
+    spocOriginMap: {},
+    filter: "todo",
+    courseFilter: "all",
+    search: "",
+    doneOpen: false,
+    overdueOpen: false
+  },
+  moocReminder: {
+    pendingByScope: {}
+  },
+  moocAuth: {
+    hasSaved: false,
+    maskedAccount: "",
+    autoLogin: true,
+    modalOpen: false,
+    loggingIn: false,
+    error: "",
+    status: ""
   },
   filters: {
     scores: "",
@@ -709,6 +862,9 @@ const state = {
     allCode: "",
     allName: ""
   },
+  scoresBandFilter: "",
+  overviewNotificationsExpanded: false,
+  notificationModalOpen: false,
   errors: [],
   updatedAt: ""
 };
@@ -758,6 +914,15 @@ let refreshInFlight = null;
 let refreshFlightTermCode = "";
 let refreshQueued = false;
 let refreshQueuedForceTerms = false;
+const ROUTE_AUTO_REFRESH_COOLDOWN_MS = 5 * 60 * 1000;
+let lastLiveAcademicSyncAt = 0;
+let lastLiveAcademicSyncTermCode = "";
+
+function hasFreshAcademicDataForCurrentTerm() {
+  if (!state.connected || state.fatalError || (state.errors && state.errors.length)) return false;
+  if (!lastLiveAcademicSyncAt || lastLiveAcademicSyncTermCode !== (state.termCode || "")) return false;
+  return (Date.now() - lastLiveAcademicSyncAt) < ROUTE_AUTO_REFRESH_COOLDOWN_MS;
+}
 // Android 启动时先恢复本地展示数据，再由原生安排远程会话探测。这个 Promise
 // 是 single-flight 门闩：首屏、手动刷新和页面切换不会重复读取同一份本地缓存。
 let localBootstrapPromise = null;
@@ -796,20 +961,101 @@ const PERSONAL_CACHE_CHUNK_CHARS = 32 * 1024;
 const PERSONAL_CACHE_MAX_BYTES = 32 * 1024 * 1024;
 const PERSONAL_CACHE_SECRET_KEY = /(?:password|passwd|pwd|captcha|token|cookie|authorization|secret|session(?:id)?|ticket|^(?:raw|sourceCourseIndex|sourceDetailIndex)$)/i;
 
+const zhCnCollator = typeof Intl !== "undefined" && typeof Intl.Collator === "function"
+  ? new Intl.Collator("zh-CN")
+  : { compare: (a, b) => String(a ?? "").localeCompare(String(b ?? ""), "zh-CN") };
+
+const expandMappedCourseWeakCache = new WeakMap();
+const courseArrangementRowsWeakCache = new WeakMap();
+const localItemToRowWeakCache = new WeakMap();
+const localItemByIdWeakCache = new WeakMap();
+const scoreSemanticClassCache = createBoundedCache(1024);
+
+function joinNonEmpty(sep, a, b, c, d, e) {
+  let out = "";
+  if (a) out = a;
+  if (b) out = out ? `${out}${sep}${b}` : b;
+  if (c) out = out ? `${out}${sep}${c}` : c;
+  if (d) out = out ? `${out}${sep}${d}` : d;
+  if (e) out = out ? `${out}${sep}${e}` : e;
+  return out;
+}
+
+function getLocalItemById(id) {
+  const items = state.localSchedule.items;
+  if (!Array.isArray(items) || !items.length) return null;
+  let cached = localItemByIdWeakCache.get(items);
+  if (!cached || !shallowArrayMatches(items, cached.snapshot)) {
+    const map = new Map();
+    for (let i = 0; i < items.length; i += 1) {
+      const item = items[i];
+      if (item?.id) map.set(item.id, item);
+    }
+    cached = { snapshot: items.slice(), map };
+    localItemByIdWeakCache.set(items, cached);
+  }
+  return cached.map.get(String(id || "")) || null;
+}
+
+function sortedCourseWeeksKey(course) {
+  const weeks = courseWeekNumbers(course);
+  if (!weeks.size) return "";
+  if (weeks._sortedKey !== undefined) return weeks._sortedKey;
+  const key = [...weeks].sort((left, right) => left - right).join(",");
+  weeks._sortedKey = key;
+  return key;
+}
+
+function isCacheSecretKey(key) {
+  let decision = cacheSecretKeyDecisionCache.get(key);
+  if (decision === undefined) {
+    decision = PERSONAL_CACHE_SECRET_KEY.test(key);
+    if (cacheSecretKeyDecisionCache.size < 4096) cacheSecretKeyDecisionCache.set(key, decision);
+  }
+  return decision;
+}
+
 function cacheSafeValue(value, depth = 0) {
   if (value === null || value === undefined) return value;
-  if (typeof value === "string" || typeof value === "number" || typeof value === "boolean") return value;
+  const t = typeof value;
+  if (t === "string" || t === "number" || t === "boolean") return value;
   if (depth > 30) throw new Error("缓存数据层级过深，未覆盖原缓存");
   if (Array.isArray(value)) {
-    return value.map((item) => cacheSafeValue(item, depth + 1)).filter((item) => item !== undefined);
+    const len = value.length;
+    const out = [];
+    for (let i = 0; i < len; i += 1) {
+      const item = value[i];
+      if (item === undefined) continue;
+      if (item === null || typeof item !== "object") {
+        if (typeof item !== "function" && typeof item !== "symbol") out.push(item);
+        continue;
+      }
+      const safe = cacheSafeValue(item, depth + 1);
+      if (safe !== undefined) out.push(safe);
+    }
+    return out;
   }
-  if (typeof value !== "object") return undefined;
+  if (t !== "object") return undefined;
   const result = {};
-  Object.entries(value).forEach(([key, child]) => {
-    if (PERSONAL_CACHE_SECRET_KEY.test(key)) return;
-    const safe = cacheSafeValue(child, depth + 1);
-    if (safe !== undefined) result[key] = safe;
-  });
+  const keys = Object.keys(value);
+  for (let i = 0; i < keys.length; i += 1) {
+    const key = keys[i];
+    if (key === "raw" || key === "sourceCourseIndex" || key === "sourceDetailIndex") continue;
+    const child = value[key];
+    if (child === undefined) continue;
+    if (isCacheSecretKey(key)) continue;
+    if (child === null) {
+      result[key] = null;
+      continue;
+    }
+    const ct = typeof child;
+    if (ct === "string" || ct === "number" || ct === "boolean") {
+      result[key] = child;
+    } else if (ct === "object") {
+      const safe = cacheSafeValue(child, depth + 1);
+      if (safe !== undefined) result[key] = safe;
+    }
+  }
   return result;
 }
 
@@ -860,6 +1106,9 @@ function cacheScheduleDetailRows(data = state.data) {
     return schoolPersonalScheduleRows(indexedCourses, details);
   }
 
+  const score = (row) => (row?.teachingClassId ? 2 : 0) + (extractClockText(row?.time) ? 1 : 0);
+  const rowIndex = buildCourseIdentityIndex([], false);
+  const courseIndex = buildCourseIdentityIndex(courses, true);
   const append = (candidate, sourceCourseIndex = -1) => {
     if (!candidate || candidate.source === "local" || !hasSchedulePlacement(candidate)) return;
     const normalized = Number.isInteger(candidate.sourceCourseIndex)
@@ -867,24 +1116,36 @@ function cacheScheduleDetailRows(data = state.data) {
       : sourceCourseIndex >= 0
         ? { ...candidate, sourceCourseIndex }
         : candidate;
-    const existingIndex = rows.findIndex((row) => sameCourse(row, normalized));
-    if (existingIndex >= 0) {
-      mergeCourseFields(rows[existingIndex], normalized);
-      if (!Number.isInteger(rows[existingIndex].sourceCourseIndex) && Number.isInteger(normalized.sourceCourseIndex)) {
-        rows[existingIndex].sourceCourseIndex = normalized.sourceCourseIndex;
+    const slot = findInCourseIdentityIndex(rowIndex, normalized, (entry) => sameCourse(entry.row, normalized));
+    if (slot) {
+      const existing = slot.row;
+      if (score(normalized) > score(existing)) {
+        const preferred = { ...normalized };
+        mergeCourseFields(preferred, existing);
+        slot.row = preferred;
+        rows[slot.index] = preferred;
+      } else {
+        mergeCourseFields(existing, normalized);
+      }
+      if (!Number.isInteger(rows[slot.index].sourceCourseIndex) && Number.isInteger(normalized.sourceCourseIndex)) {
+        rows[slot.index].sourceCourseIndex = normalized.sourceCourseIndex;
       }
       return;
     }
+    const newSlot = { index: rows.length, row: normalized };
     rows.push(normalized);
+    addToCourseIdentityIndex(rowIndex, normalized, newSlot);
   };
 
   // Keep the already authoritative grid/list merge first. It preserves the
   // sourceCourseIndex used to connect every arrangement back to its compact
   // course row after the snapshot is hydrated.
   details.forEach((detail) => {
-    const sourceCourseIndex = Number.isInteger(detail?.sourceCourseIndex)
-      ? detail.sourceCourseIndex
-      : courses.findIndex((course) => courseIdentityMatches(course, detail));
+    let sourceCourseIndex = Number.isInteger(detail?.sourceCourseIndex) ? detail.sourceCourseIndex : -1;
+    if (sourceCourseIndex < 0) {
+      const found = findInCourseIdentityIndex(courseIndex, detail, (idx) => courseIdentityMatches(courses[idx], detail));
+      if (found !== undefined) sourceCourseIndex = found;
+    }
     append(detail, sourceCourseIndex);
   });
 
@@ -902,11 +1163,44 @@ function cacheScheduleDetailRows(data = state.data) {
   return rows;
 }
 
-function cacheTermSnapshot(data = state.data) {
+function normalizeCachedExamRow(exam) {
+  if (!exam || typeof exam !== "object") return exam;
+  const examSlot = displayValue(exam.examSlot || exam.session || parseExamTimeDescription(exam.time || "").session, "");
+  const unarranged = Boolean(exam.unarranged || exam.status === "未排考");
+  if (exam.examSlot === examSlot && exam.session === examSlot && exam.unarranged === unarranged) return exam;
+  return {
+    ...exam,
+    examSlot,
+    session: examSlot,
+    unarranged
+  };
+}
+
+function normalizeCachedExamRows(rows) {
+  return (Array.isArray(rows) ? rows : []).map((exam) => normalizeCachedExamRow(exam));
+}
+
+function cacheTermSnapshotCore(data = state.data) {
+  if (data && typeof data === "object") {
+    const cached = cacheTermSnapshotWeakCache.get(data);
+    if (cached
+      && shallowArrayMatches(data.scores, cached.scores)
+      && shallowArrayMatches(data.exams, cached.exams)
+      && shallowArrayMatches(data.courses, cached.courses)
+      && shallowArrayMatches(data.scheduleDetail, cached.scheduleDetail)
+      && data.scheduleSources === cached.scheduleSources
+      && data.scheduleSync === cached.scheduleSync
+      && data.updatedAtByDomain === cached.updatedAtByDomain
+      && data.scheduleSource === cached.scheduleSource
+      && data.gpa === cached.gpa
+      && data.gpaMeta === cached.gpaMeta) {
+      return cached.snapshot;
+    }
+  }
   const projection = linkScheduleRecords(normalizeCachedCourseRows(data.courses), cacheScheduleDetailRows(data));
-  return cacheSafeValue({
+  const snapshot = cacheSafeValue({
     scores: data.scores,
-    exams: data.exams,
+    exams: normalizeCachedExamRows(data.exams),
     courses: projection.courses.map(course => ({ ...course, arrangementsComplete: true })),
     // Cache the complete parsed arrangement set, not only the grid response.
     // raw is intentionally removed by cacheSafeValue, so this projection is
@@ -919,6 +1213,26 @@ function cacheTermSnapshot(data = state.data) {
     gpa: data.gpa,
     gpaMeta: data.gpaMeta
   }) || {};
+  if (data && typeof data === "object") {
+    cacheTermSnapshotWeakCache.set(data, {
+      scores: Array.isArray(data.scores) ? data.scores.slice() : data.scores,
+      exams: Array.isArray(data.exams) ? data.exams.slice() : data.exams,
+      courses: Array.isArray(data.courses) ? data.courses.slice() : data.courses,
+      scheduleDetail: Array.isArray(data.scheduleDetail) ? data.scheduleDetail.slice() : data.scheduleDetail,
+      scheduleSources: data.scheduleSources,
+      scheduleSync: data.scheduleSync,
+      updatedAtByDomain: data.updatedAtByDomain,
+      scheduleSource: data.scheduleSource,
+      gpa: data.gpa,
+      gpaMeta: data.gpaMeta,
+      snapshot
+    });
+  }
+  return snapshot;
+}
+
+function cacheTermSnapshot(data = state.data) {
+  return { ...cacheTermSnapshotCore(data) };
 }
 
 function cacheDateText(value) {
@@ -962,7 +1276,8 @@ function scoreReminderText(value) {
 function scoreReminderFingerprint(row = {}, termCode = state.termCode) {
   const identity = scoreReminderText(row.detailId)
     || [row.code, row.name, row.credit].map(scoreReminderText).join("|");
-  const result = [row.score, row.gpa, row.status, row.retake].map(scoreReminderText).join("|");
+  const gpaPart = row.gpaEstimated ? "—" : row.gpa;
+  const result = [row.score, gpaPart, row.status, row.retake].map(scoreReminderText).join("|");
   return identity && result ? scoreReminderHash(`${scoreReminderText(termCode)}|${identity}|${result}`) : "";
 }
 
@@ -1038,7 +1353,8 @@ function queueNewScoreReminder(termCode, liveScores, cachedScores = null) {
 }
 
 function currentScoreReminder() {
-  if (state.view !== "scores" || state.loading) return null;
+  if (state.view !== "scores") return null;
+  if (state.loading && !state.data.scores.length && !(typeof hasCachedPersonalDomain === "function" && hasCachedPersonalDomain("scores"))) return null;
   const scope = scoreReminderScope(state.termCode);
   const pending = scope ? state.scoreReminder.pendingByScope[scope] : null;
   return pending?.termCode === state.termCode && pending.rows?.length ? pending : null;
@@ -1054,6 +1370,1955 @@ function acknowledgeCurrentScoreReminder() {
   delete state.scoreReminder.pendingByScope[pending.scope];
   render();
 }
+
+function examReminderStorageKey(termCode, profile = scoreReminderProfile()) {
+  const scope = scoreReminderScope(termCode, profile);
+  return scope ? `${EXAM_REMINDER_STORAGE_PREFIX}.${scope}` : "";
+}
+
+function examReminderHasRecord(row = {}) {
+  return Boolean(hasDisplayValue(row?.name));
+}
+
+function examReminderFingerprint(row = {}, termCode = state.termCode) {
+  const identity = [row.code, row.name, row.type].map(scoreReminderText).filter(Boolean).join("|")
+    || scoreReminderText(row.examId);
+  const schedule = (row.unarranged || row.status === "未排考")
+    ? "unarranged"
+    : [row.dateKey, row.start, row.end, row.place, row.seat].map(scoreReminderText).join("|");
+  return identity && schedule ? scoreReminderHash(`${scoreReminderText(termCode)}|${identity}|${schedule}`) : "";
+}
+
+function examReminderFingerprints(rows, termCode) {
+  return [...new Set((rows || [])
+    .filter(examReminderHasRecord)
+    .map((row) => examReminderFingerprint(row, termCode))
+    .filter(Boolean))];
+}
+
+function readExamReminderBaseline(termCode, profile = scoreReminderProfile()) {
+  const key = examReminderStorageKey(termCode, profile);
+  if (!key) return null;
+  const raw = readStoredSetting(key, "");
+  if (!raw) return null;
+  try {
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? new Set(parsed.map(String).filter(Boolean)) : null;
+  } catch {
+    return null;
+  }
+}
+
+function writeExamReminderBaseline(termCode, fingerprints, profile = scoreReminderProfile()) {
+  const key = examReminderStorageKey(termCode, profile);
+  if (!key) return false;
+  writeStoredSetting(key, JSON.stringify([...new Set(fingerprints || [])].slice(-3000)));
+  return true;
+}
+
+function queueNewExamReminder(termCode, liveExams, cachedExams = null) {
+  const profile = scoreReminderProfile();
+  const scope = scoreReminderScope(termCode, profile);
+  if (!scope || !Array.isArray(liveExams)) return [];
+  let baseline = readExamReminderBaseline(termCode, profile);
+  if (baseline === null) {
+    const cachedFingerprints = Array.isArray(cachedExams)
+      ? examReminderFingerprints(cachedExams, termCode)
+      : [];
+    const canCompareWithCache = cachedFingerprints.length > 0;
+    baseline = new Set(canCompareWithCache
+      ? cachedFingerprints
+      : examReminderFingerprints(liveExams, termCode));
+    writeExamReminderBaseline(termCode, baseline, profile);
+    if (!canCompareWithCache) return [];
+  }
+  const newRows = liveExams.filter((row) => {
+    if (!examReminderHasRecord(row)) return false;
+    const fingerprint = examReminderFingerprint(row, termCode);
+    return fingerprint && !baseline.has(fingerprint);
+  });
+  if (!newRows.length) return [];
+  const existing = state.examReminder.pendingByScope[scope];
+  const merged = new Map();
+  [...(existing?.rows || []), ...newRows].forEach((row) => {
+    const fingerprint = examReminderFingerprint(row, termCode);
+    if (fingerprint) merged.set(fingerprint, row);
+  });
+  state.examReminder.pendingByScope[scope] = {
+    scope,
+    profile,
+    termCode: String(termCode || ""),
+    rows: [...merged.values()]
+  };
+  return newRows;
+}
+
+function currentExamReminder() {
+  if (state.view !== "exams") return null;
+  if (state.loading && !state.data.exams.length && !(typeof hasCachedPersonalDomain === "function" && hasCachedPersonalDomain("exams"))) return null;
+  const scope = scoreReminderScope(state.termCode);
+  const pending = scope ? state.examReminder.pendingByScope[scope] : null;
+  return pending?.termCode === state.termCode && pending.rows?.length ? pending : null;
+}
+
+function acknowledgeCurrentExamReminder() {
+  const pending = currentExamReminder();
+  if (!pending) return;
+  const baseline = readExamReminderBaseline(pending.termCode, pending.profile) || new Set();
+  examReminderFingerprints([...(state.data.exams || []), ...(pending.rows || [])], pending.termCode)
+    .forEach((fingerprint) => baseline.add(fingerprint));
+  writeExamReminderBaseline(pending.termCode, baseline, pending.profile);
+  delete state.examReminder.pendingByScope[pending.scope];
+  render();
+}
+
+/* -------------------------------------------------------------------------
+ * China University MOOC (icourse163.org) & SPOC quiz/homework tracker
+ *
+ * Strictly read-only: only queries member identity, active courses (type=10),
+ * term DTOs, SPOC origin links, and per-item status endpoints. Ended courses
+ * are excluded from scanning and cache, and cached data stays available if the
+ * MOOC web session expires unexpectedly.
+ * ---------------------------------------------------------------------- */
+
+const MOOC_MD5_SHIFTS = [
+  7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22,
+  5, 9, 14, 20, 5, 9, 14, 20, 5, 9, 14, 20, 5, 9, 14, 20,
+  4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23,
+  6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21
+];
+const MOOC_MD5_K = Array.from({ length: 64 }, (_, i) => Math.floor(Math.abs(Math.sin(i + 1)) * 0x100000000) >>> 0);
+
+function moocUtf8Bytes(input) {
+  const str = String(input ?? "");
+  if (typeof globalThis.TextEncoder === "function") {
+    return new globalThis.TextEncoder().encode(str);
+  }
+  const encoded = unescape(encodeURIComponent(str));
+  const out = new Uint8Array(encoded.length);
+  for (let i = 0; i < encoded.length; i += 1) out[i] = encoded.charCodeAt(i);
+  return out;
+}
+
+function moocMd5Hex(input) {
+  const bytes = moocUtf8Bytes(input);
+  const bitLen = bytes.length * 8;
+  const paddedLen = Math.ceil((bytes.length + 9) / 64) * 64;
+  const padded = new Uint8Array(paddedLen);
+  padded.set(bytes);
+  padded[bytes.length] = 0x80;
+  const lowBits = bitLen >>> 0;
+  const highBits = Math.floor(bitLen / 0x100000000) >>> 0;
+  padded[paddedLen - 8] = lowBits & 0xff;
+  padded[paddedLen - 7] = (lowBits >>> 8) & 0xff;
+  padded[paddedLen - 6] = (lowBits >>> 16) & 0xff;
+  padded[paddedLen - 5] = (lowBits >>> 24) & 0xff;
+  padded[paddedLen - 4] = highBits & 0xff;
+  padded[paddedLen - 3] = (highBits >>> 8) & 0xff;
+  padded[paddedLen - 2] = (highBits >>> 16) & 0xff;
+  padded[paddedLen - 1] = (highBits >>> 24) & 0xff;
+
+  let a0 = 0x67452301;
+  let b0 = 0xefcdab89;
+  let c0 = 0x98badcfe;
+  let d0 = 0x10325476;
+  const words = new Uint32Array(16);
+
+  for (let offset = 0; offset < paddedLen; offset += 64) {
+    for (let j = 0; j < 16; j += 1) {
+      const idx = offset + j * 4;
+      words[j] = (padded[idx] | (padded[idx + 1] << 8) | (padded[idx + 2] << 16) | (padded[idx + 3] << 24)) >>> 0;
+    }
+    let a = a0;
+    let b = b0;
+    let c = c0;
+    let d = d0;
+    for (let i = 0; i < 64; i += 1) {
+      let f;
+      let g;
+      if (i < 16) {
+        f = (b & c) | ((~b) & d);
+        g = i;
+      } else if (i < 32) {
+        f = (d & b) | ((~d) & c);
+        g = (5 * i + 1) % 16;
+      } else if (i < 48) {
+        f = b ^ c ^ d;
+        g = (3 * i + 5) % 16;
+      } else {
+        f = c ^ (b | (~d));
+        g = (7 * i) % 16;
+      }
+      const temp = d;
+      d = c;
+      c = b;
+      const sum = (a + (f >>> 0) + MOOC_MD5_K[i] + words[g]) >>> 0;
+      const s = MOOC_MD5_SHIFTS[i];
+      const rotated = ((sum << s) | (sum >>> (32 - s))) >>> 0;
+      b = (b + rotated) >>> 0;
+      a = temp;
+    }
+    a0 = (a0 + a) >>> 0;
+    b0 = (b0 + b) >>> 0;
+    c0 = (c0 + c) >>> 0;
+    d0 = (d0 + d) >>> 0;
+  }
+
+  const toLeHex = (word) => {
+    let hex = "";
+    for (let i = 0; i < 4; i += 1) {
+      hex += ((word >>> (i * 8)) & 0xff).toString(16).padStart(2, "0");
+    }
+    return hex;
+  };
+  return toLeHex(a0) + toLeHex(b0) + toLeHex(c0) + toLeHex(d0);
+}
+
+function moocBuildAuthHeaders(bodyText, csrfKey = "", nowMs = Date.now(), nonce = null) {
+  const ts = String(nowMs);
+  const n = nonce != null ? String(nonce) : String(Math.floor(9000 * Math.random()) + 1000);
+  const rawBody = typeof bodyText === "string" ? bodyText : JSON.stringify(bodyText ?? {});
+  const sig = moocMd5Hex(`${rawBody}${n}${ts}${MOOC_AUTH_SALT}`).toUpperCase();
+  const headers = {
+    "Content-Type": "application/json;charset=UTF-8",
+    Timestamp: ts,
+    Nonce: n,
+    System: "v1",
+    "Auth-Signature": sig
+  };
+  if (csrfKey) headers["edu-script-token"] = String(csrfKey);
+  return headers;
+}
+
+function isAllowedMoocReadOnlyUrl(urlText = "") {
+  try {
+    const parsed = new URL(String(urlText || ""));
+    if (parsed.origin !== MOOC_ORIGIN) return false;
+    return MOOC_READ_ONLY_PATHS.has(parsed.pathname) || /^\/spoc\/learn\/[^/?#]+$/.test(parsed.pathname);
+  } catch {
+    return false;
+  }
+}
+
+function isAllowedMoocSafeOpenUrl(urlText = "") {
+  try {
+    const parsed = new URL(String(urlText || ""));
+    if (parsed.origin !== MOOC_ORIGIN) return false;
+    const hash = String(parsed.hash || "");
+    if (/^#\/learn\/(?:quiz|quizscore|hw|oj|exam)/i.test(hash)) return false;
+    if (/\/(?:quiz|homework|hw|exam)/i.test(parsed.pathname)) return false;
+    if (parsed.pathname === "/" || parsed.pathname === "/home.htm" || parsed.pathname === "/member/login.htm") return true;
+    if (/^\/mooc\/learn\/[^/?#]+\/assessments$/.test(parsed.pathname)) return true;
+    return /^\/(?:spoc\/)?learn\/[^/?#]+$/.test(parsed.pathname) && (!hash || hash === "#/learn/testlist");
+  } catch {
+    return false;
+  }
+}
+
+function moocCourseSlug(course = {}) {
+  const school = String(course.schoolShortName || "NEU").trim() || "NEU";
+  const cid = Number(course.courseId || 0);
+  return cid > 0 ? `${school}-${cid}` : "";
+}
+
+function moocSafeCourseListUrl(course = {}) {
+  const slug = moocCourseSlug(course);
+  const tid = Number(course.termId || 0);
+  if (!slug || !tid) return MOOC_HOME_URL;
+  const candidate = course.isSpoc
+    ? `${MOOC_ORIGIN}/spoc/learn/${encodeURIComponent(slug)}?tid=${tid}#/learn/testlist`
+    : `${MOOC_ORIGIN}/mooc/learn/${encodeURIComponent(slug)}/assessments?tid=${tid}`;
+  return isAllowedMoocSafeOpenUrl(candidate) ? candidate : MOOC_HOME_URL;
+}
+
+function openMoocSafeUrl(urlText = MOOC_HOME_URL) {
+  const target = isAllowedMoocSafeOpenUrl(urlText) ? String(urlText) : MOOC_HOME_URL;
+  if (globalThis.AndroidApi?.openMoocUrl) {
+    globalThis.AndroidApi.openMoocUrl(target);
+    return;
+  }
+  if (globalThis.chrome?.runtime?.sendMessage) {
+    chrome.runtime.sendMessage({ type: "open-mooc-url", url: target }, (res) => {
+      if (chrome.runtime.lastError || !res?.ok) {
+        if (globalThis.chrome?.tabs?.create) chrome.tabs.create({ url: target, active: true });
+        else globalThis.open?.(target, "_blank", "noopener,noreferrer");
+      }
+    });
+    return;
+  }
+  if (globalThis.chrome?.tabs?.create) {
+    chrome.tabs.create({ url: target, active: true });
+    return;
+  }
+  globalThis.open?.(target, "_blank", "noopener,noreferrer");
+}
+
+function moocIsCourseActive(course = {}, nowMs = Date.now()) {
+  const endTime = Number(course?.endTime || 0);
+  if (endTime > 0 && endTime < nowMs) return false;
+  return true;
+}
+
+function moocParseCoursePanels(rawList = [], isSpocRequest = false) {
+  if (!Array.isArray(rawList)) return [];
+  const results = [];
+  for (const item of rawList) {
+    if (!item || typeof item !== "object") continue;
+    const termPanel = item.termPanel && typeof item.termPanel === "object" ? item.termPanel : {};
+    const courseId = Number(item.id || termPanel.courseId || 0);
+    const termId = Number(termPanel.id || 0);
+    if (!courseId || !termId) continue;
+    const mode = Number(termPanel.mode ?? item.mode ?? (isSpocRequest ? 10 : 0));
+    const isSpoc = Boolean(isSpocRequest || mode === 10 || mode === 15 || mode === 20 || Number(item.courseType) === 1);
+    const fromTermId = Number(termPanel.fromTermId || 0) || null;
+    results.push({
+      courseId,
+      termId,
+      name: String(item.name || "未命名课程").trim(),
+      shortName: String(item.shortName || "").trim(),
+      schoolShortName: String(item.schoolPanel?.shortName || "NEU").trim() || "NEU",
+      schoolName: String(item.schoolPanel?.name || "").trim(),
+      mode,
+      isSpoc,
+      isSpocSync: mode === 10,
+      fromTermId,
+      originTermId: fromTermId && isSpoc ? fromTermId : null,
+      originCourseId: null,
+      originCourseName: "",
+      startTime: Number(termPanel.startTime || 0) || 0,
+      endTime: Number(termPanel.endTime || 0) || 0
+    });
+  }
+  return results;
+}
+
+function moocExtractSpocOriginFromHtml(html = "") {
+  const text = String(html || "");
+  if (!text) return { originTermId: 0, originCourseId: 0, originCourseName: "" };
+  const moocTermBlock = text.match(/window\.moocTermDto\s*=\s*\{([\s\S]*?)\};/);
+  const moocTermId = moocTermBlock
+    ? Number(moocTermBlock[1].match(/\bid\s*:\s*["']?(\d{6,14})["']?/)?.[1] || 0)
+    : 0;
+  const cardBlock = text.match(/window\.moocCourseCardDto\s*=\s*\{([\s\S]*?)\};/);
+  const cardCurrentTermId = cardBlock
+    ? Number(cardBlock[1].match(/\bcurrentTermId\s*:\s*["']?(\d{6,14})["']?/)?.[1] || 0)
+    : 0;
+  const cardCourseId = cardBlock
+    ? Number(cardBlock[1].match(/\bid\s*:\s*["']?(\d{6,14})["']?/)?.[1] || 0)
+    : 0;
+  const cardName = cardBlock
+    ? String(cardBlock[1].match(/\bname\s*:\s*["']([^"']+)["']/)?.[1] || "").trim()
+    : "";
+  return {
+    originTermId: moocTermId || cardCurrentTermId || 0,
+    originCourseId: cardCourseId || 0,
+    originCourseName: cardName
+  };
+}
+
+async function moocResolveSpocOrigins(spocCourses = [], moocCourses = [], cachedMap = {}, fetchHtmlFn = null, nowMs = Date.now()) {
+  const originMap = { ...(cachedMap && typeof cachedMap === "object" ? cachedMap : {}) };
+  const moocByTermId = new Map();
+  for (const m of moocCourses) {
+    if (m?.termId) moocByTermId.set(Number(m.termId), m);
+  }
+  const activeSpoc = spocCourses.filter((c) => moocIsCourseActive(c, nowMs));
+  for (const course of activeSpoc) {
+    const tidKey = String(course.termId);
+    let info = null;
+    if (course.fromTermId && Number(course.fromTermId) !== course.termId && (course.isSpocSync || moocByTermId.has(course.fromTermId))) {
+      info = {
+        originTermId: Number(course.fromTermId),
+        originCourseId: moocByTermId.get(Number(course.fromTermId))?.courseId || 0,
+        originCourseName: moocByTermId.get(Number(course.fromTermId))?.name || ""
+      };
+    } else if (originMap[tidKey]?.originTermId) {
+      info = { ...originMap[tidKey] };
+    } else if (course.isSpocSync && typeof fetchHtmlFn === "function") {
+      const slug = moocCourseSlug(course);
+      if (slug) {
+        try {
+          const html = await fetchHtmlFn(`${MOOC_ORIGIN}/spoc/learn/${encodeURIComponent(slug)}?tid=${course.termId}`);
+          const parsed = moocExtractSpocOriginFromHtml(html);
+          if (parsed.originTermId && parsed.originTermId !== course.termId) {
+            info = parsed;
+          }
+        } catch {
+          // 网络异常时保留已有映射，不中断同步流程。
+        }
+      }
+    }
+    if (info && info.originTermId) {
+      const matchedMooc = moocByTermId.get(Number(info.originTermId));
+      if (matchedMooc) {
+        info.originCourseId = info.originCourseId || matchedMooc.courseId;
+        info.originCourseName = info.originCourseName || matchedMooc.name;
+      }
+      course.originTermId = Number(info.originTermId);
+      course.originCourseId = Number(info.originCourseId || 0) || null;
+      course.originCourseName = String(info.originCourseName || "");
+      originMap[tidKey] = {
+        originTermId: course.originTermId,
+        originCourseId: course.originCourseId,
+        originCourseName: course.originCourseName
+      };
+    }
+  }
+  return originMap;
+}
+
+function moocBuildUnifiedCoursePlan(moocCourses = [], spocCourses = [], originMap = {}, nowMs = Date.now()) {
+  const claimedOriginTermIds = new Set();
+  const unified = [];
+  const seenSpocTerms = new Set();
+
+  for (const rawSpoc of spocCourses) {
+    if (!rawSpoc || !moocIsCourseActive(rawSpoc, nowMs)) continue;
+    if (seenSpocTerms.has(rawSpoc.termId)) continue;
+    seenSpocTerms.add(rawSpoc.termId);
+    const linked = originMap?.[String(rawSpoc.termId)];
+    const originTermId = Number(rawSpoc.originTermId || linked?.originTermId || (rawSpoc.isSpocSync ? rawSpoc.fromTermId : 0) || 0) || null;
+    const termTargets = [{ termId: rawSpoc.termId, sourceKind: "spoc" }];
+    if (originTermId && originTermId !== rawSpoc.termId) {
+      termTargets.push({ termId: originTermId, sourceKind: "spoc-origin" });
+      claimedOriginTermIds.add(originTermId);
+    }
+    unified.push({
+      ...rawSpoc,
+      isSpoc: true,
+      originTermId,
+      originCourseId: rawSpoc.originCourseId || linked?.originCourseId || null,
+      originCourseName: rawSpoc.originCourseName || linked?.originCourseName || "",
+      listUrl: moocSafeCourseListUrl({ ...rawSpoc, isSpoc: true }),
+      termTargets
+    });
+  }
+
+  for (const rawMooc of moocCourses) {
+    if (!rawMooc || !moocIsCourseActive(rawMooc, nowMs)) continue;
+    if (claimedOriginTermIds.has(Number(rawMooc.termId))) continue;
+    unified.push({
+      ...rawMooc,
+      isSpoc: false,
+      originTermId: null,
+      listUrl: moocSafeCourseListUrl({ ...rawMooc, isSpoc: false }),
+      termTargets: [{ termId: rawMooc.termId, sourceKind: "mooc" }]
+    });
+  }
+
+  return unified;
+}
+
+function moocMakeTermTaskRecord(item = {}, kind = "quiz", { course = {}, chapterName = "", sourceKind = "mooc", termId = 0 } = {}) {
+  const test = item.test && typeof item.test === "object" ? item.test : item;
+  const tid = Number(test.id || item.contentId || item.id || 0);
+  if (!tid) return null;
+  const rawUserScore = test.userScore != null ? Number(test.userScore) : null;
+  const bonusScore = test.bonusScore != null ? Number(test.bonusScore) : 0;
+  const scorePubStatus = test.scorePubStatus != null ? Number(test.scorePubStatus) : null;
+  // MOOC 列表接口会对尚未作答的测验/作业返回默认 userScore=0；
+  // 未经详情接口核验前，只有大于 0 的得分才可视为已提交。
+  const effectiveScore = rawUserScore != null && Number.isFinite(rawUserScore) && rawUserScore > 0
+    ? (kind === "quiz" ? rawUserScore + (Number.isFinite(bonusScore) ? bonusScore : 0) : rawUserScore)
+    : null;
+  return {
+    tid,
+    kind,
+    courseId: Number(course.courseId || 0),
+    termId: Number(termId || course.termId || 0),
+    courseTermId: Number(course.termId || termId || 0),
+    courseName: String(course.name || "未命名课程"),
+    courseIsSpoc: Boolean(course.isSpoc),
+    sourceKind: String(sourceKind || "mooc"),
+    chapterName: String(chapterName || "").trim(),
+    title: String(test.name || item.name || "未命名任务").trim(),
+    releaseTime: Number(test.releaseTime || item.releaseTime || 0) || 0,
+    deadline: Number(test.deadline || test.endTime || item.deadline || 0) || 0,
+    evaluateJudgeType: test.evaluateJudgeType != null ? Number(test.evaluateJudgeType) : null,
+    evaluateStart: Number(test.evaluateStart || 0) || 0,
+    evaluateEnd: Number(test.evaluateEnd || 0) || 0,
+    evaluateScoreReleaseTime: Number(test.evaluateScoreReleaseTime || 0) || 0,
+    scorePubStatus,
+    totalScore: test.totalScore != null ? Number(test.totalScore) : null,
+    questionCount: test.questionCount != null ? Number(test.questionCount) : null,
+    testType: test.type != null ? Number(test.type) : null,
+    usedTryCount: null,
+    totalTryCount: test.totalTryCount != null ? Number(test.totalTryCount) : null,
+    effectiveScore,
+    submitted: effectiveScore != null,
+    statusVerified: effectiveScore != null,
+    listUrl: course.listUrl || moocSafeCourseListUrl(course)
+  };
+}
+
+function moocExtractTermTasks(mocTermDto = {}, meta = {}) {
+  if (!mocTermDto || typeof mocTermDto !== "object") return [];
+  const tasks = [];
+  const seenTids = new Set();
+  const chapters = Array.isArray(mocTermDto.chapters) ? mocTermDto.chapters : [];
+
+  const pushTask = (item, kind, chapterName) => {
+    const rec = moocMakeTermTaskRecord(item, kind, { ...meta, chapterName });
+    if (!rec || seenTids.has(rec.tid)) return;
+    seenTids.add(rec.tid);
+    tasks.push(rec);
+  };
+
+  for (const chapter of chapters) {
+    if (!chapter || typeof chapter !== "object") continue;
+    const chapterName = String(chapter.name || "").trim();
+    const quizs = Array.isArray(chapter.quizs) ? chapter.quizs : [];
+    const homeworks = Array.isArray(chapter.homeworks) ? chapter.homeworks : [];
+    for (const q of quizs) pushTask(q, "quiz", chapterName);
+    for (const h of homeworks) pushTask(h, "homework", chapterName);
+    const lessons = Array.isArray(chapter.lessons) ? chapter.lessons : [];
+    for (const lesson of lessons) {
+      if (!lesson || !lesson.test?.id) continue;
+      if (Number(lesson.contentType) === 3) pushTask(lesson, "quiz", chapterName);
+      else if (Number(lesson.contentType) === 4 || Number(lesson.contentType) === 5) pushTask(lesson, "homework", chapterName);
+    }
+  }
+
+  const exams = Array.isArray(mocTermDto.exams) ? mocTermDto.exams : [];
+  for (const exam of exams) {
+    pushTask(exam, "exam", "考试");
+  }
+  return tasks;
+}
+
+function moocMergeCourseTasks(tasks = []) {
+  const byTid = new Map();
+  for (const task of tasks) {
+    if (!task || !task.tid) continue;
+    const existing = byTid.get(task.tid);
+    if (!existing) {
+      byTid.set(task.tid, task);
+      continue;
+    }
+    if (existing.sourceKind !== "spoc" && task.sourceKind === "spoc") {
+      byTid.set(task.tid, {
+        ...existing,
+        ...task,
+        effectiveScore: task.effectiveScore ?? existing.effectiveScore,
+        submitted: Boolean(task.submitted || existing.submitted)
+      });
+    }
+  }
+  return [...byTid.values()];
+}
+
+function moocNeedsLiveStatusFetch(task = {}, nowMs = Date.now()) {
+  if (!task || !task.tid) return false;
+  if (task.kind !== "quiz" && task.kind !== "homework") return false;
+  if (task.releaseTime && task.releaseTime > nowMs) return false;
+  const recentCutoff = nowMs - 3 * 24 * 3600 * 1000;
+  const activeWindow = (task.deadline && task.deadline >= recentCutoff)
+    || (task.evaluateEnd && task.evaluateEnd >= nowMs)
+    || (task.evaluateScoreReleaseTime && task.evaluateScoreReleaseTime >= nowMs)
+    || !task.deadline;
+  if (!activeWindow) return false;
+  if (task.kind === "homework") {
+    return task.effectiveScore == null || !task.statusVerified || (task.evaluateEnd && nowMs <= task.evaluateEnd);
+  }
+  return !task.statusVerified || task.effectiveScore == null || (task.deadline && task.deadline >= nowMs);
+}
+
+function moocApplyQuizStatus(task = {}, info = {}) {
+  if (!info || typeof info !== "object") return task;
+  const answers = Array.isArray(info.ansformInfoList) ? info.ansformInfoList : [];
+  const validAnswer = answers.find((a) => Number(a?.effectStatus) === 10);
+  const topEffect = info.effectScore != null && Number.isFinite(Number(info.effectScore))
+    ? Number(info.effectScore)
+    : null;
+  const validScore = validAnswer?.score != null && Number.isFinite(Number(validAnswer.score))
+    ? Number(validAnswer.score)
+    : null;
+  const usedTryCount = info.usedTryCount != null && Number.isFinite(Number(info.usedTryCount))
+    ? Number(info.usedTryCount)
+    : task.usedTryCount;
+  const totalTryCount = info.totalTryCount != null && Number.isFinite(Number(info.totalTryCount))
+    ? Number(info.totalTryCount)
+    : task.totalTryCount;
+  // MOOC 对未作答测验（usedTryCount === 0 且无作答记录）也会返回 effectScore: 0；
+  // 必须有实际作答次数、提交时间、有效答卷或正分成绩才算已提交。
+  const hasTries = Number(usedTryCount || 0) > 0;
+  const hasLastSubmit = Number(info.lastSubmitTime || 0) > 0;
+  const hasAnswerRecord = answers.some((a) => Number(a?.effectStatus) === 10 || Number(a?.submitTime || 0) > 0);
+  const hasTargetSubmitted = Number(info.targetAnswerform?.effectStatus) === 10 || Number(info.targetAnswerform?.submitTime || 0) > 0;
+  const hasPositiveScore = (topEffect != null && topEffect > 0) || (validScore != null && validScore > 0);
+  const submitted = Boolean(hasTries || hasLastSubmit || hasAnswerRecord || hasTargetSubmitted || hasPositiveScore);
+  const prevPositive = task.effectiveScore != null && Number(task.effectiveScore) > 0 ? Number(task.effectiveScore) : null;
+  const effectiveScore = submitted ? (topEffect ?? validScore ?? prevPositive) : null;
+  return {
+    ...task,
+    deadline: Number(info.deadline || task.deadline || 0) || 0,
+    totalScore: info.totalScore != null ? Number(info.totalScore) : task.totalScore,
+    usedTryCount,
+    totalTryCount,
+    effectiveScore,
+    submitted,
+    statusVerified: true
+  };
+}
+
+function moocApplyHomeworkStatus(task = {}, info = {}) {
+  if (!info || typeof info !== "object") return task;
+  const aid = info.aid != null ? Number(info.aid) : 0;
+  const submitStatus = info.submitStatus != null ? Number(info.submitStatus) : null;
+  const hasPositiveScore = task.effectiveScore != null && Number.isFinite(Number(task.effectiveScore)) && Number(task.effectiveScore) > 0;
+  const submitted = Boolean(submitStatus === 2 || aid > 0 || hasPositiveScore);
+  return {
+    ...task,
+    releaseTime: Number(info.releaseTime || task.releaseTime || 0) || 0,
+    deadline: Number(info.deadline || task.deadline || 0) || 0,
+    evaluateJudgeType: info.evaluateJudgeType != null ? Number(info.evaluateJudgeType) : task.evaluateJudgeType,
+    evaluateStart: Number(info.evaluateStart || task.evaluateStart || 0) || 0,
+    evaluateEnd: Number(info.evaluateEnd || task.evaluateEnd || 0) || 0,
+    evaluateScoreReleaseTime: Number(info.evaluateScoreReleaseTime || task.evaluateScoreReleaseTime || 0) || 0,
+    scorePubStatus: info.scorePubStatus != null ? Number(info.scorePubStatus) : task.scorePubStatus,
+    totalScore: info.totalScore != null ? Number(info.totalScore) : task.totalScore,
+    questionCount: info.questionCount != null ? Number(info.questionCount) : task.questionCount,
+    effectiveScore: submitted ? task.effectiveScore : null,
+    submitted,
+    statusVerified: true
+  };
+}
+
+function moocFormatTimestamp(ms) {
+  const value = Number(ms || 0);
+  if (!value) return "—";
+  const d = new Date(value);
+  if (!Number.isFinite(d.getTime())) return "—";
+  const yyyy = d.getFullYear();
+  const mm = String(d.getMonth() + 1).padStart(2, "0");
+  const dd = String(d.getDate()).padStart(2, "0");
+  const hh = String(d.getHours()).padStart(2, "0");
+  const min = String(d.getMinutes()).padStart(2, "0");
+  return `${yyyy}/${mm}/${dd} ${hh}:${min}`;
+}
+
+function moocFormatCountdown(targetMs, nowMs = Date.now(), prefix = "剩") {
+  const target = Number(targetMs || 0);
+  if (!target) return "";
+  const diff = target - nowMs;
+  if (diff <= 0) return "";
+  const totalMinutes = Math.ceil(diff / 60000);
+  if (totalMinutes < 60) return `${prefix} ${totalMinutes} 分钟`;
+  const totalHours = Math.floor(diff / 3600000);
+  if (totalHours < 48) {
+    const remMinutes = Math.floor((diff % 3600000) / 60000);
+    return `${prefix} ${totalHours} 小时${remMinutes > 0 && totalHours < 12 ? ` ${remMinutes} 分` : ""}`;
+  }
+  const days = Math.ceil(diff / (24 * 3600 * 1000));
+  return `${prefix} ${days} 天`;
+}
+
+function moocManualDoneKey(tid, phase = "submit") {
+  const numTid = Number(tid || 0);
+  if (!Number.isFinite(numTid) || numTid <= 0) return "";
+  return `${numTid}:${phase === "peer-review" ? "peer-review" : "submit"}`;
+}
+
+function moocNormalizeManualDoneEntry(entry) {
+  if (typeof entry === "number") {
+    return Number.isFinite(entry) && entry > 0 ? `${Math.trunc(entry)}:submit` : "";
+  }
+  const text = String(entry || "").trim();
+  if (!text) return "";
+  const match = text.match(/^(\d+)(?::(submit|peer-review))?$/);
+  if (!match) return "";
+  const id = Number(match[1]);
+  if (!Number.isFinite(id) || id <= 0) return "";
+  return `${id}:${match[2] === "peer-review" ? "peer-review" : "submit"}`;
+}
+
+function moocHasManualDonePhase(manualSet, tid, phase = "submit") {
+  const numTid = Number(tid || 0);
+  if (!numTid || !(manualSet instanceof Set)) return false;
+  if (phase === "peer-review") {
+    return manualSet.has(`${numTid}:peer-review`);
+  }
+  return manualSet.has(`${numTid}:submit`) || manualSet.has(numTid) || manualSet.has(String(numTid));
+}
+
+function moocClassifyTask(task = {}, nowMs = Date.now(), manualDoneSet = null) {
+  const releaseTime = Number(task.releaseTime || 0);
+  const deadline = Number(task.deadline || (!task.evaluateEnd && !task.releaseTime ? task.activeDeadline : 0) || 0);
+  const evaluateStart = Number(task.evaluateStart || 0);
+  const evaluateEnd = Number(task.evaluateEnd || 0);
+  const evaluateScoreReleaseTime = Number(task.evaluateScoreReleaseTime || 0);
+  const manualSet = manualDoneSet instanceof Set
+    ? manualDoneSet
+    : readMoocManualDoneSet(state.mooc.memberId);
+  const hasPositiveScore = task.effectiveScore != null
+    && Number.isFinite(Number(task.effectiveScore))
+    && Number(task.effectiveScore) > 0;
+  const explicitZeroTries = task.kind === "quiz"
+    && task.usedTryCount != null
+    && Number(task.usedTryCount) === 0
+    && !hasPositiveScore;
+  const submitted = !explicitZeroTries && Boolean(task.submitted || hasPositiveScore);
+  const effectiveScore = explicitZeroTries
+    ? null
+    : submitted
+      ? (task.effectiveScore != null && Number.isFinite(Number(task.effectiveScore)) ? Number(task.effectiveScore) : null)
+      : (hasPositiveScore ? Number(task.effectiveScore) : null);
+
+  const hasPeerReviewStage = task.kind === "homework"
+    && Number(task.evaluateJudgeType) === 1
+    && evaluateStart > 0
+    && evaluateEnd > 0;
+  const manualSubmitDone = moocHasManualDonePhase(manualSet, task.tid, "submit")
+    || (Boolean(task.manualDone) && task.manualPhase !== "peer-review" && task.manualSubmitDone !== false);
+  const manualPeerDone = moocHasManualDonePhase(manualSet, task.tid, "peer-review")
+    || (Boolean(task.manualDone) && task.manualPhase === "peer-review");
+
+  let statusKey = "todo";
+  let statusLabel = "待完成";
+  let urgent = false;
+  let manualDone = false;
+  let manualPhase = "submit";
+  let activeDeadline = deadline || 0;
+  let countdownText = "";
+
+  if (releaseTime && nowMs < releaseTime) {
+    statusKey = "upcoming";
+    statusLabel = "未开放";
+    activeDeadline = releaseTime;
+    countdownText = moocFormatCountdown(releaseTime, nowMs, "距离开放");
+  } else if (!submitted && !manualSubmitDone && deadline && nowMs <= deadline) {
+    statusKey = "todo";
+    manualPhase = "submit";
+    urgent = (deadline - nowMs) <= MOOC_URGENT_WINDOW_MS;
+    statusLabel = urgent ? "临近截止" : "待完成";
+    activeDeadline = deadline;
+    countdownText = moocFormatCountdown(deadline, nowMs, "截止剩");
+  } else if (hasPeerReviewStage && nowMs >= evaluateStart && nowMs <= evaluateEnd) {
+    manualPhase = "peer-review";
+    activeDeadline = evaluateEnd;
+    if (manualPeerDone) {
+      statusKey = "done";
+      manualDone = true;
+      urgent = false;
+      statusLabel = "互评·手动完成";
+      countdownText = "互评已完成";
+    } else {
+      statusKey = "peer-review";
+      urgent = (evaluateEnd - nowMs) <= MOOC_PEER_URGENT_WINDOW_MS;
+      statusLabel = (submitted || manualSubmitDone) ? "互评中（已提交）" : "互评中（未提交）";
+      countdownText = moocFormatCountdown(evaluateEnd, nowMs, "互评剩");
+    }
+  } else if (hasPeerReviewStage && deadline && nowMs < evaluateStart && (submitted || manualSubmitDone)) {
+    statusKey = "done";
+    manualPhase = "submit";
+    manualDone = !submitted && manualSubmitDone;
+    statusLabel = submitted ? "已提交·待互评" : "已标提交·待互评";
+    countdownText = `互评 ${moocShortDateText(evaluateStart)} 开始`;
+  } else if (submitted) {
+    statusKey = "done";
+    const scorePublished = task.kind !== "homework"
+      || Number(task.scorePubStatus) === 1
+      || !evaluateScoreReleaseTime
+      || nowMs >= evaluateScoreReleaseTime;
+    if (effectiveScore != null && scorePublished) {
+      statusLabel = `已得分 ${effectiveScore.toFixed(effectiveScore % 1 === 0 ? 0 : 2)}${task.totalScore ? `/${task.totalScore}` : ""}`;
+    } else if (task.kind === "homework" && Number(task.evaluateJudgeType) === 2 && evaluateScoreReleaseTime && nowMs < evaluateScoreReleaseTime) {
+      statusLabel = "已提交·待批改";
+    } else {
+      statusLabel = "已提交";
+    }
+    countdownText = effectiveScore != null && scorePublished ? statusLabel : "已完成";
+  } else if (manualPeerDone) {
+    statusKey = "done";
+    manualDone = true;
+    manualPhase = "peer-review";
+    statusLabel = "互评·手动完成";
+    countdownText = "互评已完成";
+  } else if (manualSubmitDone) {
+    statusKey = "done";
+    manualDone = true;
+    manualPhase = "submit";
+    statusLabel = hasPeerReviewStage && (!evaluateEnd || nowMs < evaluateEnd)
+      ? "已标提交·待互评"
+      : "手动标记完成";
+    countdownText = "手动完成";
+  } else if (deadline && nowMs > deadline) {
+    statusKey = "overdue";
+    statusLabel = "已截止·未提交";
+    countdownText = "已截止";
+  } else {
+    statusKey = "todo";
+    statusLabel = "待完成";
+  }
+
+  return {
+    ...task,
+    effectiveScore,
+    submitted,
+    manualDone,
+    manualPhase,
+    manualSubmitDone,
+    manualPeerDone,
+    hasPeerReviewStage,
+    statusKey,
+    statusLabel,
+    urgent,
+    activeDeadline,
+    countdownText
+  };
+}
+
+function moocClassifyAndSortTasks(tasks = [], nowMs = Date.now(), manualDoneSet = null) {
+  const rankOrder = { todo: 0, "peer-review": 0, upcoming: 1, done: 2, overdue: 3 };
+  const resolvedManualSet = manualDoneSet instanceof Set
+    ? manualDoneSet
+    : readMoocManualDoneSet(state.mooc.memberId);
+  return (Array.isArray(tasks) ? tasks : [])
+    .map((task) => moocClassifyTask(task, nowMs, resolvedManualSet))
+    .sort((left, right) => {
+      const rDelta = (rankOrder[left.statusKey] ?? 9) - (rankOrder[right.statusKey] ?? 9);
+      if (rDelta !== 0) return rDelta;
+      const lTime = Number(left.activeDeadline || left.deadline || Number.MAX_SAFE_INTEGER);
+      const rTime = Number(right.activeDeadline || right.deadline || Number.MAX_SAFE_INTEGER);
+      if (lTime !== rTime) return lTime - rTime;
+      return Number(left.tid || 0) - Number(right.tid || 0);
+    });
+}
+
+function sanitizeMoocCachePayload(payload = {}, nowMs = Date.now()) {
+  const rawCourses = Array.isArray(payload.courses) ? payload.courses : [];
+  const courses = rawCourses
+    .filter((c) => c && c.courseId && c.termId && moocIsCourseActive(c, nowMs))
+    .map((c) => ({
+      courseId: Number(c.courseId),
+      termId: Number(c.termId),
+      name: String(c.name || "").trim(),
+      shortName: String(c.shortName || "").trim(),
+      schoolShortName: String(c.schoolShortName || "NEU").trim() || "NEU",
+      mode: Number(c.mode || 0),
+      isSpoc: Boolean(c.isSpoc),
+      isSpocSync: Boolean(c.isSpocSync),
+      fromTermId: Number(c.fromTermId || 0) || null,
+      originTermId: Number(c.originTermId || 0) || null,
+      originCourseId: Number(c.originCourseId || 0) || null,
+      originCourseName: String(c.originCourseName || "").trim(),
+      startTime: Number(c.startTime || 0) || 0,
+      endTime: Number(c.endTime || 0) || 0,
+      listUrl: moocSafeCourseListUrl(c)
+    }));
+  const activeCourseTerms = new Set(courses.map((c) => Number(c.termId)));
+  const rawTasks = Array.isArray(payload.tasks) ? payload.tasks : [];
+  const tasks = rawTasks
+    .filter((t) => t && t.tid && (!activeCourseTerms.size || activeCourseTerms.has(Number(t.courseTermId || t.termId))))
+    .map((t) => {
+      const usedTryCount = t.usedTryCount != null && Number.isFinite(Number(t.usedTryCount)) ? Number(t.usedTryCount) : null;
+      const rawEffective = t.effectiveScore != null && Number.isFinite(Number(t.effectiveScore)) ? Number(t.effectiveScore) : null;
+      const isCorruptZeroQuiz = String(t.kind || "quiz") === "quiz" && usedTryCount === 0 && !(rawEffective != null && rawEffective > 0);
+      const effectiveScore = isCorruptZeroQuiz ? null : rawEffective;
+      const submitted = isCorruptZeroQuiz ? false : Boolean(t.submitted);
+      const statusVerified = isCorruptZeroQuiz ? false : Boolean(t.statusVerified);
+      return {
+        tid: Number(t.tid),
+        kind: String(t.kind || "quiz"),
+        courseId: Number(t.courseId || 0),
+        termId: Number(t.termId || 0),
+        courseTermId: Number(t.courseTermId || t.termId || 0),
+        courseName: String(t.courseName || "").trim(),
+        courseIsSpoc: Boolean(t.courseIsSpoc),
+        sourceKind: String(t.sourceKind || "mooc"),
+        chapterName: String(t.chapterName || "").trim(),
+        title: String(t.title || "").trim(),
+        releaseTime: Number(t.releaseTime || 0) || 0,
+        deadline: Number(t.deadline || 0) || 0,
+        evaluateJudgeType: t.evaluateJudgeType != null ? Number(t.evaluateJudgeType) : null,
+        evaluateStart: Number(t.evaluateStart || 0) || 0,
+        evaluateEnd: Number(t.evaluateEnd || 0) || 0,
+        evaluateScoreReleaseTime: Number(t.evaluateScoreReleaseTime || 0) || 0,
+        scorePubStatus: t.scorePubStatus != null ? Number(t.scorePubStatus) : null,
+        totalScore: t.totalScore != null ? Number(t.totalScore) : null,
+        questionCount: t.questionCount != null ? Number(t.questionCount) : null,
+        testType: t.testType != null ? Number(t.testType) : null,
+        usedTryCount,
+        totalTryCount: t.totalTryCount != null ? Number(t.totalTryCount) : null,
+        effectiveScore,
+        submitted,
+        statusVerified,
+        listUrl: isAllowedMoocSafeOpenUrl(t.listUrl) ? t.listUrl : MOOC_HOME_URL
+      };
+    });
+  const spocOriginMap = {};
+  const rawOriginMap = payload.spocOriginMap && typeof payload.spocOriginMap === "object" ? payload.spocOriginMap : {};
+  for (const c of courses) {
+    if (!c.isSpoc) continue;
+    const key = String(c.termId);
+    const val = rawOriginMap[key];
+    if (val && val.originTermId) {
+      spocOriginMap[key] = {
+        originTermId: Number(val.originTermId),
+        originCourseId: Number(val.originCourseId || 0) || null,
+        originCourseName: String(val.originCourseName || "").trim()
+      };
+    }
+  }
+  return {
+    version: 2,
+    memberId: String(payload.memberId || "").replace(/[^\d]/g, ""),
+    updatedAt: String(payload.updatedAt || ""),
+    courses,
+    tasks,
+    spocOriginMap
+  };
+}
+
+function saveMoocCache(payload, nowMs = Date.now()) {
+  const sanitized = sanitizeMoocCachePayload(payload, nowMs);
+  const serialized = JSON.stringify(sanitized);
+  writeStoredSetting(MOOC_CACHE_STORAGE_KEY, serialized);
+  try {
+    globalThis.AndroidApi?.saveMoocCache?.(serialized);
+  } catch {
+    // 忽略原生写入异常，localStorage 已作为兜底。
+  }
+  return sanitized;
+}
+
+function loadMoocCache(nowMs = Date.now()) {
+  let raw = "";
+  try {
+    if (typeof globalThis.AndroidApi?.loadMoocCache === "function") {
+      raw = String(globalThis.AndroidApi.loadMoocCache() || "");
+    }
+  } catch {
+    raw = "";
+  }
+  if (!raw) raw = readStoredSetting(MOOC_CACHE_STORAGE_KEY, "");
+  if (!raw) return null;
+  try {
+    const parsed = JSON.parse(raw);
+    if (!parsed || typeof parsed !== "object") return null;
+    const sanitized = sanitizeMoocCachePayload(parsed, nowMs);
+    if (
+      Number(parsed.version || 0) !== sanitized.version
+      || sanitized.courses.length !== (parsed.courses || []).length
+      || sanitized.tasks.length !== (parsed.tasks || []).length
+    ) {
+      // 有已结束课程被自动清理或旧版本缓存修正，回写清理后的精简缓存。
+      saveMoocCache(sanitized, nowMs);
+    }
+    return sanitized;
+  } catch {
+    return null;
+  }
+}
+
+function hydrateMoocCache(nowMs = Date.now()) {
+  const cached = loadMoocCache(nowMs);
+  if (!cached) return false;
+  state.mooc.memberId = cached.memberId || state.mooc.memberId;
+  state.mooc.updatedAt = cached.updatedAt || "";
+  state.mooc.courses = cached.courses;
+  state.mooc.tasks = moocClassifyAndSortTasks(cached.tasks, nowMs);
+  state.mooc.spocOriginMap = cached.spocOriginMap;
+  state.mooc.fromCache = Boolean(cached.courses.length || cached.tasks.length);
+  state.mooc.loaded = true;
+  if (state.mooc.tasks.length) {
+    queueMoocReminder(cached.memberId || "default", state.mooc.tasks, nowMs);
+  }
+  return state.mooc.fromCache;
+}
+
+function clearMoocCache() {
+  try {
+    window.localStorage.removeItem(MOOC_CACHE_STORAGE_KEY);
+  } catch {
+    // ignore storage errors
+  }
+  try {
+    globalThis.AndroidApi?.clearMoocCache?.();
+  } catch {
+    // ignore native bridge errors
+  }
+  state.mooc.courses = [];
+  state.mooc.tasks = [];
+  state.mooc.spocOriginMap = {};
+  state.mooc.updatedAt = "";
+  state.mooc.fromCache = false;
+  state.mooc.loaded = false;
+  state.mooc.error = "";
+  state.moocReminder.pendingByScope = {};
+  setNotice("已清除中国大学 MOOC 缓存。", "success");
+  render();
+}
+
+function moocCacheStatusText() {
+  const count = state.mooc.courses?.length || 0;
+  const taskCount = state.mooc.tasks?.length || 0;
+  if (!count && !taskCount) return "尚未缓存中国大学 MOOC 数据（已结束课程会自动排除）";
+  const time = state.mooc.updatedAt ? cacheDateText(state.mooc.updatedAt) : "";
+  return `已缓存 ${count} 门在修课程 / ${taskCount} 项任务${time ? ` · 更新于 ${time}` : ""}`;
+}
+
+function moocManualDoneStorageKey(memberId = "") {
+  const id = String(memberId || state.mooc.memberId || "default").replace(/[^\w-]/g, "") || "default";
+  return `${MOOC_MANUAL_DONE_STORAGE_PREFIX}.${id}`;
+}
+
+function readMoocManualDoneSet(memberId = state.mooc.memberId) {
+  const raw = readStoredSetting(moocManualDoneStorageKey(memberId), "");
+  if (!raw) return new Set();
+  try {
+    const parsed = JSON.parse(raw);
+    return new Set(
+      (Array.isArray(parsed) ? parsed : [])
+        .map(moocNormalizeManualDoneEntry)
+        .filter(Boolean)
+    );
+  } catch {
+    return new Set();
+  }
+}
+
+function writeMoocManualDoneSet(memberId, doneSet) {
+  const list = [...(doneSet || [])]
+    .map(moocNormalizeManualDoneEntry)
+    .filter(Boolean)
+    .slice(-2000);
+  writeStoredSetting(moocManualDoneStorageKey(memberId), JSON.stringify(list));
+}
+
+function resolveMoocTaskPhase(numTid, explicitPhase = "") {
+  if (explicitPhase === "peer-review" || explicitPhase === "submit") return explicitPhase;
+  const match = (state.mooc.tasks || []).find((t) => Number(t.tid) === numTid);
+  if (!match) return "submit";
+  return match.manualPhase === "peer-review" || match.statusKey === "peer-review" ? "peer-review" : "submit";
+}
+
+function setMoocTaskManualDone(tid, done = true, phase = "") {
+  const numTid = Number(tid || 0);
+  if (!numTid) return false;
+  const resolvedPhase = resolveMoocTaskPhase(numTid, phase);
+  const key = moocManualDoneKey(numTid, resolvedPhase);
+  if (!key) return false;
+  const scope = String(state.mooc.memberId || "default").replace(/[^\w-]/g, "") || "default";
+  const doneSet = readMoocManualDoneSet(scope);
+  if (done) {
+    doneSet.add(key);
+  } else {
+    doneSet.delete(key);
+    if (resolvedPhase === "submit") {
+      doneSet.delete(numTid);
+      doneSet.delete(String(numTid));
+    }
+  }
+  writeMoocManualDoneSet(scope, doneSet);
+
+  const cleaned = (state.mooc.tasks || []).map((t) => {
+    if (Number(t.tid) !== numTid) return t;
+    const copy = { ...t };
+    delete copy.manualDone;
+    delete copy.manualPhase;
+    delete copy.manualSubmitDone;
+    delete copy.manualPeerDone;
+    return copy;
+  });
+  state.mooc.tasks = moocClassifyAndSortTasks(cleaned, Date.now(), doneSet);
+
+  if (done) {
+    Object.keys(state.moocReminder.pendingByScope || {}).forEach((pendingKey) => {
+      const pending = state.moocReminder.pendingByScope[pendingKey];
+      if (!pending || !Array.isArray(pending.rows)) return;
+      const remaining = pending.rows.filter((row) => !(
+        Number(row.tid) === numTid
+        && (row.manualPhase || (row.statusKey === "peer-review" ? "peer-review" : "submit")) === resolvedPhase
+      ));
+      if (remaining.length) pending.rows = remaining;
+      else delete state.moocReminder.pendingByScope[pendingKey];
+    });
+  }
+  const undoMsg = resolvedPhase === "peer-review" ? "已撤销互评完成标记。" : "已撤销手动完成标记。";
+  const doneMsg = resolvedPhase === "peer-review"
+    ? "已标记互评阶段为完成。"
+    : state.mooc.tasks.find((t) => Number(t.tid) === numTid)?.hasPeerReviewStage
+      ? "已标记提交为完成（互评阶段开启后仍会提醒）。"
+      : "已手动标记为已完成。";
+  setNotice(done ? doneMsg : undoMsg, "success");
+  render();
+  return true;
+}
+
+function toggleMoocTaskManualDone(tid, phase = "") {
+  const numTid = Number(tid || 0);
+  if (!numTid) return false;
+  const resolvedPhase = resolveMoocTaskPhase(numTid, phase);
+  const scope = String(state.mooc.memberId || "default").replace(/[^\w-]/g, "") || "default";
+  const doneSet = readMoocManualDoneSet(scope);
+  const nextDone = !moocHasManualDonePhase(doneSet, numTid, resolvedPhase);
+  return setMoocTaskManualDone(numTid, nextDone, resolvedPhase);
+}
+
+function moocReminderStorageKey(memberId = "") {
+  const id = String(memberId || "default").replace(/[^\w-]/g, "") || "default";
+  return `${MOOC_REMINDER_STORAGE_PREFIX}.${id}`;
+}
+
+function readMoocReminderBaseline(memberId = "") {
+  const raw = readStoredSetting(moocReminderStorageKey(memberId), "");
+  if (!raw) return null;
+  try {
+    const parsed = JSON.parse(raw);
+    return {
+      seen: new Set(Array.isArray(parsed?.seen) ? parsed.seen.map(String) : []),
+      urgentAck: new Set(Array.isArray(parsed?.urgentAck) ? parsed.urgentAck.map(String) : [])
+    };
+  } catch {
+    return null;
+  }
+}
+
+function writeMoocReminderBaseline(memberId = "", baseline = { seen: new Set(), urgentAck: new Set() }) {
+  writeStoredSetting(moocReminderStorageKey(memberId), JSON.stringify({
+    seen: [...(baseline.seen || [])].slice(-2000),
+    urgentAck: [...(baseline.urgentAck || [])].slice(-2000)
+  }));
+}
+
+function moocReminderFingerprint(task = {}) {
+  return [
+    Number(task.courseId || 0),
+    Number(task.termId || 0),
+    String(task.kind || "quiz"),
+    Number(task.tid || 0),
+    Number(task.deadline || 0),
+    Number(task.evaluateEnd || 0)
+  ].join("|");
+}
+
+function moocUrgentFingerprint(task = {}, stage = "2d") {
+  return [
+    Number(task.courseId || 0),
+    Number(task.tid || 0),
+    String(task.statusKey || ""),
+    Number(task.activeDeadline || 0),
+    String(stage || "2d")
+  ].join("|");
+}
+
+function moocDeadlineReminderStage(task = {}, nowMs = Date.now()) {
+  if (!task || (task.statusKey !== "todo" && task.statusKey !== "peer-review")) return "";
+  const remaining = Number(task.activeDeadline || 0) - nowMs;
+  if (remaining > 0 && remaining <= MOOC_REMIND_1D_WINDOW_MS) return "1d";
+  if (remaining > 0 && remaining <= MOOC_REMIND_2D_WINDOW_MS) return "2d";
+  return "";
+}
+
+function moocStageReminderReason(task = {}, stage = "") {
+  if (stage === "1d") return task.statusKey === "peer-review" ? "互评不足 1 天" : "截止前 1 天提醒";
+  if (stage === "2d") return task.statusKey === "peer-review" ? "互评不足 2 天" : "截止前 2 天提醒";
+  return task.statusKey === "peer-review" ? "互评进行中" : "新任务 / 时间更新";
+}
+
+function queueMoocReminder(memberId, tasks = [], nowMs = Date.now()) {
+  const scope = String(memberId || "default").replace(/[^\w-]/g, "") || "default";
+  const manualDoneSet = readMoocManualDoneSet(scope);
+  const classified = moocClassifyAndSortTasks(tasks, nowMs, manualDoneSet);
+  const actionable = classified.filter((t) => ["todo", "peer-review"].includes(t.statusKey));
+  const baseline = readMoocReminderBaseline(scope);
+  const queuedRows = [];
+
+  if (!baseline) {
+    const seen = new Set();
+    const urgentAck = new Set();
+    for (const task of classified) {
+      const fp = moocReminderFingerprint(task);
+      const stage = moocDeadlineReminderStage(task, nowMs);
+      if (stage) {
+        queuedRows.push({
+          ...task,
+          reminderStage: stage,
+          reminderReason: moocStageReminderReason(task, stage)
+        });
+      } else if (task.statusKey === "peer-review") {
+        queuedRows.push({
+          ...task,
+          reminderStage: "",
+          reminderReason: "互评进行中"
+        });
+      } else {
+        seen.add(fp);
+      }
+    }
+    writeMoocReminderBaseline(scope, { seen, urgentAck });
+  } else {
+    for (const task of actionable) {
+      const fp = moocReminderFingerprint(task);
+      const stage = moocDeadlineReminderStage(task, nowMs);
+      if (stage && !baseline.urgentAck.has(moocUrgentFingerprint(task, stage))) {
+        queuedRows.push({
+          ...task,
+          reminderStage: stage,
+          reminderReason: moocStageReminderReason(task, stage)
+        });
+      } else if (!baseline.seen.has(fp)) {
+        queuedRows.push({
+          ...task,
+          reminderStage: "",
+          reminderReason: "新任务 / 时间更新"
+        });
+      }
+    }
+  }
+
+  if (!queuedRows.length) return [];
+  const existing = state.moocReminder.pendingByScope[scope];
+  const merged = new Map();
+  (existing?.rows || []).forEach((row) => merged.set(Number(row.tid), row));
+  queuedRows.forEach((row) => merged.set(Number(row.tid), row));
+  const sortedRows = [...merged.values()].sort((left, right) => (
+    Number(left.activeDeadline || left.deadline || Number.MAX_SAFE_INTEGER)
+    - Number(right.activeDeadline || right.deadline || Number.MAX_SAFE_INTEGER)
+  ));
+  state.moocReminder.pendingByScope[scope] = {
+    scope,
+    memberId: scope,
+    rows: sortedRows
+  };
+  return queuedRows;
+}
+
+function currentMoocReminder() {
+  if (!["overview", "mooc"].includes(state.view)) return null;
+  if (hasActiveModalState()) return null;
+  if (typeof currentScoreReminder === "function" && currentScoreReminder()) return null;
+  if (typeof currentExamReminder === "function" && currentExamReminder()) return null;
+  const scope = String(state.mooc.memberId || "default").replace(/[^\w-]/g, "") || "default";
+  const pending = state.moocReminder.pendingByScope[scope];
+  return pending?.rows?.length ? pending : null;
+}
+
+function acknowledgeCurrentMoocReminder({ navigate = false } = {}) {
+  const pending = currentMoocReminder();
+  if (!pending) return;
+  const baseline = readMoocReminderBaseline(pending.memberId) || { seen: new Set(), urgentAck: new Set() };
+  const ackMap = new Map((pending.rows || []).map((p) => [Number(p.tid), p]));
+  for (const row of [...(state.mooc.tasks || []), ...(pending.rows || [])]) {
+    const ackRow = ackMap.get(Number(row.tid));
+    if (ackRow || row.statusKey === "done" || row.statusKey === "overdue") {
+      baseline.seen.add(moocReminderFingerprint(row));
+      const stage = ackRow?.reminderStage || "";
+      if (stage === "1d") {
+        baseline.urgentAck.add(moocUrgentFingerprint(ackRow || row, "2d"));
+        baseline.urgentAck.add(moocUrgentFingerprint(ackRow || row, "1d"));
+      } else if (stage === "2d") {
+        baseline.urgentAck.add(moocUrgentFingerprint(ackRow || row, "2d"));
+      }
+    }
+  }
+  writeMoocReminderBaseline(pending.memberId, baseline);
+  delete state.moocReminder.pendingByScope[pending.scope];
+  if (navigate) {
+    state.view = "mooc";
+    requestStaggerReveal();
+  }
+  render();
+}
+
+async function getMoocCsrfKey() {
+  if (typeof globalThis.AndroidApi?.getMoocCsrfKey === "function") {
+    let key = String(globalThis.AndroidApi.getMoocCsrfKey() || "").trim();
+    if (!key) {
+      try {
+        await moocFetchText(MOOC_HOME_URL, { method: "GET" });
+        key = String(globalThis.AndroidApi.getMoocCsrfKey() || "").trim();
+      } catch {
+        key = "";
+      }
+    }
+    return key;
+  }
+  if (globalThis.chrome?.runtime?.sendMessage) {
+    return new Promise((resolve) => {
+      chrome.runtime.sendMessage({ type: "mooc-get-csrf" }, (res) => {
+        if (chrome.runtime.lastError || !res?.ok) resolve("");
+        else resolve(String(res.csrfKey || "").trim());
+      });
+    });
+  }
+  return "";
+}
+
+async function moocFetchText(url, { method = "GET", body = "", headers = {}, timeoutMs = 12000 } = {}) {
+  const target = String(url || "").trim();
+  if (!isAllowedMoocReadOnlyUrl(target)) {
+    throw new Error("禁止访问非只读 MOOC 接口");
+  }
+  if (typeof globalThis.AndroidApi?.request === "function") {
+    const requestId = `mooc-${Date.now()}-${++nativeRequestSequence}`;
+    const result = await new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        nativeRequests.delete(requestId);
+        reject(new Error("中国大学 MOOC 请求超时"));
+      }, timeoutMs);
+      nativeRequests.set(requestId, { resolve, reject, timer });
+      try {
+        globalThis.AndroidApi.request(
+          requestId,
+          method,
+          target,
+          String(body || ""),
+          JSON.stringify(headers || {})
+        );
+      } catch (error) {
+        nativeRequests.delete(requestId);
+        clearTimeout(timer);
+        reject(error);
+      }
+    });
+    return {
+      ok: result.status >= 200 && result.status < 300,
+      status: Number(result.status || 0),
+      text: String(result.body || "")
+    };
+  }
+  if (globalThis.chrome?.runtime?.sendMessage) {
+    return new Promise((resolve, reject) => {
+      chrome.runtime.sendMessage({ type: "mooc-fetch", url: target, method, body: String(body || ""), headers }, (res) => {
+        if (chrome.runtime.lastError) {
+          reject(new Error(chrome.runtime.lastError.message || "MOOC 扩展桥接失败"));
+          return;
+        }
+        if (!res) {
+          reject(new Error("MOOC 扩展未返回结果"));
+          return;
+        }
+        if (res.status === -1 && res.error) {
+          reject(new Error(res.error));
+          return;
+        }
+        resolve({ ok: Boolean(res.ok), status: Number(res.status || 0), text: String(res.text || "") });
+      });
+    });
+  }
+  const response = await fetch(target, {
+    method,
+    headers,
+    body: method === "GET" ? undefined : String(body || ""),
+    credentials: "include",
+    cache: "no-store"
+  });
+  return { ok: response.ok, status: response.status, text: await response.text() };
+}
+
+async function moocRpcPost(path, payload = null, { csrfKey = "", json = false, needAuth = false } = {}) {
+  const url = `${MOOC_ORIGIN}${path}${csrfKey ? `?csrfKey=${encodeURIComponent(csrfKey)}` : ""}`;
+  let bodyStr = "";
+  let headers = {};
+  if (json) {
+    bodyStr = JSON.stringify(payload ?? {});
+    headers = needAuth
+      ? moocBuildAuthHeaders(bodyStr, csrfKey)
+      : { "Content-Type": "application/json;charset=UTF-8", ...(csrfKey ? { "edu-script-token": csrfKey } : {}) };
+  } else {
+    if (payload && typeof payload === "object") {
+      const form = new URLSearchParams();
+      Object.entries(payload).forEach(([k, v]) => {
+        if (v !== undefined && v !== null) form.set(k, String(v));
+      });
+      bodyStr = form.toString();
+    } else if (typeof payload === "string") {
+      bodyStr = payload;
+    }
+    headers = {
+      "Content-Type": "application/x-www-form-urlencoded;charset=UTF-8",
+      ...(csrfKey ? { "edu-script-token": csrfKey } : {})
+    };
+  }
+  const res = await moocFetchText(url, { method: "POST", body: bodyStr, headers });
+  if (res.status === 401 || res.status === 403) {
+    return { ok: false, authRequired: true, code: res.status, result: null };
+  }
+  const trimmed = String(res.text || "").trim();
+  if (!trimmed || trimmed.startsWith("<")) {
+    return { ok: false, authRequired: true, code: res.status, result: null };
+  }
+  try {
+    const parsed = JSON.parse(trimmed);
+    const code = Number(parsed?.code);
+    if (!Number.isFinite(code) || code !== 0) {
+      return { ok: false, authRequired: code === -1 || code === 1 || code === 401, code, result: parsed?.result ?? null };
+    }
+    return { ok: true, authRequired: false, code: 0, result: parsed.result ?? null };
+  } catch {
+    return { ok: false, authRequired: false, code: res.status, result: null };
+  }
+}
+
+async function moocRunLimited(items = [], limit = 4, worker) {
+  const results = new Array(items.length);
+  let cursor = 0;
+  const runWorker = async () => {
+    while (cursor < items.length) {
+      const idx = cursor++;
+      try {
+        results[idx] = await worker(items[idx], idx);
+      } catch {
+        results[idx] = items[idx];
+      }
+    }
+  };
+  const workers = Array.from({ length: Math.min(limit, Math.max(1, items.length)) }, () => runWorker());
+  await Promise.all(workers);
+  return results;
+}
+
+let moocRefreshInFlight = null;
+let moocAutoLoginAttemptedForFailure = false;
+
+async function loadMoocCredentialState() {
+  try {
+    if (typeof globalThis.AndroidApi?.getMoocCredentialState === "function") {
+      const parsed = JSON.parse(String(globalThis.AndroidApi.getMoocCredentialState() || "{}"));
+      state.moocAuth.hasSaved = Boolean(parsed.hasSaved);
+      state.moocAuth.maskedAccount = String(parsed.maskedAccount || "");
+      state.moocAuth.autoLogin = parsed.autoLogin !== false;
+      return { ...state.moocAuth };
+    }
+    if (globalThis.chrome?.runtime?.sendMessage) {
+      return await new Promise((resolve) => {
+        chrome.runtime.sendMessage({ type: "mooc-get-credential-state" }, (res) => {
+          if (!chrome.runtime.lastError && res?.ok) {
+            state.moocAuth.hasSaved = Boolean(res.hasSaved);
+            state.moocAuth.maskedAccount = String(res.maskedAccount || "");
+            state.moocAuth.autoLogin = res.autoLogin !== false;
+          }
+          resolve({ ...state.moocAuth });
+        });
+      });
+    }
+  } catch {
+    // ignore storage/bridge read failure
+  }
+  return { ...state.moocAuth };
+}
+
+async function saveMoocAccountCredentials({ account = "", password = "", autoLogin = true, andLogin = false, button = null, event = null } = {}) {
+  state.moocAuth.error = "";
+  let res = null;
+  if (typeof globalThis.AndroidApi?.saveMoocCredentials === "function") {
+    res = JSON.parse(String(globalThis.AndroidApi.saveMoocCredentials(String(account || "").trim(), String(password || ""), Boolean(autoLogin)) || "{}"));
+  } else if (globalThis.chrome?.runtime?.sendMessage) {
+    res = await new Promise((resolve) => {
+      chrome.runtime.sendMessage({
+        type: "mooc-save-credentials",
+        account: String(account || "").trim(),
+        password: String(password || ""),
+        autoLogin: Boolean(autoLogin)
+      }, (reply) => {
+        if (chrome.runtime.lastError) resolve({ ok: false, error: chrome.runtime.lastError.message || "保存失败" });
+        else resolve(reply || { ok: false, error: "保存失败" });
+      });
+    });
+  } else {
+    res = { ok: false, error: "当前运行环境不支持本地加密凭据存储" };
+  }
+  if (!res?.ok) {
+    state.moocAuth.error = res?.error || "保存慕课账号失败";
+    render();
+    return false;
+  }
+  state.moocAuth.hasSaved = Boolean(res.hasSaved);
+  state.moocAuth.maskedAccount = String(res.maskedAccount || "");
+  state.moocAuth.autoLogin = res.autoLogin !== false;
+  state.moocAuth.error = "";
+  moocAutoLoginAttemptedForFailure = false;
+  if (typeof runParticleSaveTransition === "function") {
+    await runParticleSaveTransition(button, { event, label: andLogin ? "已保存" : "已保存", holdMs: 560 });
+  }
+  state.moocAuth.modalOpen = false;
+  setNotice("已在本机安全保存中国大学 MOOC 电脑版账号。", "success");
+  render();
+  if (andLogin) {
+    await triggerMoocAutoLogin({ background: false });
+  }
+  return true;
+}
+
+async function clearMoocAccountCredentials() {
+  if (typeof globalThis.AndroidApi?.clearMoocCredentials === "function") {
+    globalThis.AndroidApi.clearMoocCredentials();
+  } else if (globalThis.chrome?.runtime?.sendMessage) {
+    await new Promise((resolve) => {
+      chrome.runtime.sendMessage({ type: "mooc-clear-credentials" }, () => resolve());
+    });
+  }
+  state.moocAuth.hasSaved = false;
+  state.moocAuth.maskedAccount = "";
+  state.moocAuth.autoLogin = true;
+  state.moocAuth.error = "";
+  state.moocAuth.status = "";
+  moocAutoLoginAttemptedForFailure = false;
+  setNotice("已清除保存的中国大学 MOOC 账号与密码。", "success");
+  render();
+}
+
+async function triggerMoocAutoLogin({ background = false } = {}) {
+  if (state.moocAuth.loggingIn) return false;
+  if (!state.moocAuth.hasSaved) {
+    state.moocAuth.modalOpen = true;
+    render();
+    return false;
+  }
+  state.moocAuth.loggingIn = true;
+  state.moocAuth.status = background ? "正在后台自动登录中国大学 MOOC…" : "正在自动登录中国大学 MOOC…";
+  render();
+
+  if (typeof globalThis.AndroidApi?.startMoocAutoLogin === "function") {
+    try {
+      globalThis.AndroidApi.startMoocAutoLogin(Boolean(background));
+    } catch {
+      state.moocAuth.loggingIn = false;
+      state.moocAuth.status = "无法拉起慕课电脑版登录页";
+      render();
+    }
+    return true;
+  }
+
+  if (globalThis.chrome?.runtime?.sendMessage) {
+    try {
+      const res = await new Promise((resolve) => {
+        chrome.runtime.sendMessage({ type: "mooc-auto-login", background: Boolean(background) }, (reply) => {
+          if (chrome.runtime.lastError) resolve({ ok: false, error: chrome.runtime.lastError.message || "自动登录失败" });
+          else resolve(reply || { ok: false, error: "自动登录未响应" });
+        });
+      });
+      state.moocAuth.loggingIn = false;
+      if (res?.ok) {
+        state.moocAuth.status = "";
+        moocAutoLoginAttemptedForFailure = false;
+        setNotice("中国大学 MOOC 电脑版登录成功，正在同步任务…", "success");
+        await refreshMoocTasks({ manual: !background, silent: background });
+        return true;
+      }
+      state.moocAuth.status = res?.message || res?.error || "需要你手动完成电脑版登录";
+      if (!background || res?.challengeRequired) {
+        setNotice(state.moocAuth.status, res?.challengeRequired ? "info" : "error");
+      }
+      render();
+      return false;
+    } catch {
+      state.moocAuth.loggingIn = false;
+      render();
+      return false;
+    }
+  }
+
+  state.moocAuth.loggingIn = false;
+  openMoocSafeUrl(MOOC_LOGIN_URL);
+  return false;
+}
+
+globalThis.__onAndroidMoocLoginResult = (ok, message = "") => {
+  state.moocAuth.loggingIn = false;
+  state.moocAuth.status = ok ? "" : String(message || "");
+  if (ok) {
+    moocAutoLoginAttemptedForFailure = false;
+    setNotice("中国大学 MOOC 登录成功，正在同步…", "success");
+    refreshMoocTasks({ manual: true, silent: true });
+  } else {
+    render();
+  }
+};
+
+const SHEET_HANDLE_MARKUP = '<div class="sheet-handle" aria-hidden="true"></div>';
+
+function renderMoocAccountModal() {
+  if (!state.moocAuth?.modalOpen) return "";
+  const storageHint = IS_ANDROID_APP
+    ? "Android 端使用 Android Keystore AES-GCM 硬件/系统密钥加密保存，仅用于电脑版登录页（可一键快捷复制）；不会上传服务器，遇到滑块或短信验证时由你手动完成。"
+    : "Chrome 扩展端仅保存在本机 `chrome.storage.local` 隔离区，会话过期时自动打开电脑版登录页填表；不会导出进缓存文件，遇到滑块或短信验证时自动切至前台由你手动完成。";
+  return `<div class="modal-backdrop" role="presentation" data-mooc-account-modal="1"><section class="detail-modal mooc-account-modal" role="dialog" aria-modal="true" aria-label="中国大学 MOOC 账号配置">${SHEET_HANDLE_MARKUP}<div class="detail-modal-head"><div><p class="eyebrow">MOOC ACCOUNT</p><h3>中国大学 MOOC 账号</h3><p class="muted">${state.moocAuth.hasSaved ? `当前已保存：${escapeHtml(state.moocAuth.maskedAccount)}` : "尚未保存账号（将使用电脑版登录）"}</p></div><button class="button button-ghost detail-modal-close" type="button" data-action="close-mooc-account-modal">关闭</button></div><div class="local-form-grid"><label class="local-form-field"><span>慕课账号（手机号 / 网易邮箱）</span><input id="moocAccountInput" type="text" autocomplete="username" placeholder="输入手机号或网易邮箱" /></label><label class="local-form-field"><span>登录密码</span><input id="moocPasswordInput" type="password" autocomplete="current-password" placeholder="${state.moocAuth.hasSaved ? "留空则保留已保存密码" : "输入中国大学 MOOC 登录密码"}" /></label><label class="mooc-checkbox-row"><input id="moocAutoLoginCheck" type="checkbox" ${state.moocAuth.autoLogin ? "checked" : ""} /><span>会话过期时自动恢复登录（电脑版全功能）</span></label></div>${state.moocAuth.error ? `<p class="local-form-error" role="alert">${escapeHtml(state.moocAuth.error)}</p>` : ""}<div class="settings-callout"><strong>安全与只读声明</strong><span>${escapeHtml(storageHint)}</span></div><div class="schedule-export-actions">${state.moocAuth.hasSaved ? `<button class="button button-danger" type="button" data-action="clear-mooc-credentials">清除已保存</button>` : ""}<button class="button button-ghost" type="button" data-action="close-mooc-account-modal">取消</button><button class="button button-ghost save-button particle-save-btn" type="button" data-action="save-mooc-credentials" data-save-state="idle">仅保存</button><button class="button button-primary save-button particle-save-btn" type="button" data-action="save-and-login-mooc" data-save-state="idle">保存并登录</button></div></section></div>`;
+}
+
+async function refreshMoocTasks({ manual = false, silent = false } = {}) {
+  if (moocRefreshInFlight) return moocRefreshInFlight;
+  const run = async () => {
+    const nowMs = Date.now();
+    state.mooc.loading = true;
+    state.mooc.error = "";
+    if (!state.mooc.loaded) hydrateMoocCache(nowMs);
+    if (state.view === "mooc") render();
+
+    try {
+      const csrfKey = await getMoocCsrfKey();
+      if (!csrfKey) {
+        state.mooc.loggedIn = false;
+        state.mooc.authRequired = true;
+        state.mooc.fromCache = Boolean(state.mooc.courses.length || state.mooc.tasks.length);
+        state.mooc.tasks = moocClassifyAndSortTasks(state.mooc.tasks, nowMs);
+        if (state.mooc.tasks.length) {
+          queueMoocReminder(state.mooc.memberId || "default", state.mooc.tasks, nowMs);
+        }
+        return false;
+      }
+
+      const memberResp = await moocRpcPost("/web/j/memberBean.getUserInfoWithCreate.rpc", null, { csrfKey });
+      if (!memberResp.ok || !memberResp.result?.id) {
+        state.mooc.loggedIn = false;
+        state.mooc.authRequired = true;
+        state.mooc.fromCache = Boolean(state.mooc.courses.length || state.mooc.tasks.length);
+        state.mooc.tasks = moocClassifyAndSortTasks(state.mooc.tasks, nowMs);
+        if (state.mooc.tasks.length) {
+          queueMoocReminder(state.mooc.memberId || "default", state.mooc.tasks, nowMs);
+        }
+        if (manual && !silent) setNotice("中国大学 MOOC 登录已过期，当前继续展示缓存。", "info");
+        if (state.moocAuth.hasSaved && state.moocAuth.autoLogin && !moocAutoLoginAttemptedForFailure) {
+          moocAutoLoginAttemptedForFailure = true;
+          window.setTimeout(() => triggerMoocAutoLogin({ background: true }), 0);
+        }
+        return false;
+      }
+
+      const memberId = String(memberResp.result.id);
+      state.mooc.loggedIn = true;
+      state.mooc.authRequired = false;
+      state.mooc.memberId = memberId;
+      moocAutoLoginAttemptedForFailure = false;
+
+      const fetchCourseCategory = async (courseType) => {
+        const list = [];
+        for (let page = 1; page <= 5; page += 1) {
+          // type=10 (KTYPE_BEGINING): 仅拉取进行中课程，服务端直接跳过已结束课程。
+          const resp = await moocRpcPost(
+            "/web/j/learnerCourseRpcBean.getMyLearnedCoursePanelList.rpc",
+            { type: 10, p: page, psize: 20, courseType },
+            { csrfKey }
+          );
+          if (!resp.ok || !resp.result) {
+            if (resp.authRequired) throw Object.assign(new Error("MOOC_AUTH_REQUIRED"), { authRequired: true });
+            break;
+          }
+          const rows = moocParseCoursePanels(resp.result.result || [], courseType === 2);
+          list.push(...rows);
+          const totalPages = Math.min(5, Number(resp.result.pagination?.totlePageCount || resp.result.pagination?.totalPageCount || 1));
+          if (page >= totalPages || !rows.length) break;
+        }
+        return list.filter((c) => moocIsCourseActive(c, nowMs));
+      };
+
+      const [moocCourses, spocCourses] = await Promise.all([
+        fetchCourseCategory(1),
+        fetchCourseCategory(2)
+      ]);
+
+      const nextOriginMap = await moocResolveSpocOrigins(
+        spocCourses,
+        moocCourses,
+        state.mooc.spocOriginMap,
+        async (url) => (await moocFetchText(url, { method: "GET" })).text,
+        nowMs
+      );
+      const unifiedCourses = moocBuildUnifiedCoursePlan(moocCourses, spocCourses, nextOriginMap, nowMs);
+
+      const previousTaskByTid = new Map((state.mooc.tasks || []).map((t) => [Number(t.tid), t]));
+      const termTaskGroups = await moocRunLimited(unifiedCourses, 3, async (course) => {
+        const extracted = [];
+        for (const target of course.termTargets) {
+          const termResp = await moocRpcPost(
+            "/web/j/courseBean.getLastLearnedMocTermDto.rpc",
+            { termId: target.termId },
+            { csrfKey }
+          );
+          if (termResp.ok && termResp.result?.mocTermDto) {
+            extracted.push(...moocExtractTermTasks(termResp.result.mocTermDto, {
+              course,
+              sourceKind: target.sourceKind,
+              termId: target.termId
+            }));
+          }
+        }
+        return moocMergeCourseTasks(extracted);
+      });
+
+      const mergedTasks = termTaskGroups.flat().filter(Boolean);
+      const enrichedTasks = await moocRunLimited(mergedTasks, 4, async (task) => {
+        const prev = previousTaskByTid.get(Number(task.tid));
+        if (!moocNeedsLiveStatusFetch(task, nowMs)) {
+          if (prev && prev.statusVerified && !task.statusVerified) {
+            return {
+              ...task,
+              submitted: prev.submitted,
+              effectiveScore: task.effectiveScore ?? prev.effectiveScore,
+              usedTryCount: task.usedTryCount ?? prev.usedTryCount,
+              totalTryCount: task.totalTryCount ?? prev.totalTryCount,
+              statusVerified: prev.statusVerified
+            };
+          }
+          return task;
+        }
+        const rpcPath = task.kind === "homework"
+          ? "/web/j/mocQuizRpcBean.getOpenHomeworkInfo.rpc"
+          : "/web/j/mocQuizRpcBean.getOpenQuizInfo.rpc";
+        const body = task.kind === "homework"
+          ? { tid: task.tid, aid: null, isDraft: false }
+          : { tid: task.tid, targetAid: null, isDraft: false };
+        const infoResp = await moocRpcPost(rpcPath, body, { csrfKey, json: true, needAuth: true });
+        if (infoResp.ok && infoResp.result) {
+          return task.kind === "homework"
+            ? moocApplyHomeworkStatus(task, infoResp.result)
+            : moocApplyQuizStatus(task, infoResp.result);
+        }
+        if (prev && prev.statusVerified) {
+          return {
+            ...task,
+            submitted: prev.submitted,
+            effectiveScore: task.effectiveScore ?? prev.effectiveScore,
+            usedTryCount: task.usedTryCount ?? prev.usedTryCount,
+            totalTryCount: task.totalTryCount ?? prev.totalTryCount,
+            statusVerified: true
+          };
+        }
+        return task;
+      });
+
+      const updatedAt = new Date().toISOString();
+      const saved = saveMoocCache({
+        memberId,
+        updatedAt,
+        courses: unifiedCourses,
+        tasks: enrichedTasks,
+        spocOriginMap: nextOriginMap
+      }, nowMs);
+
+      state.mooc.courses = saved.courses;
+      state.mooc.spocOriginMap = saved.spocOriginMap;
+      state.mooc.tasks = moocClassifyAndSortTasks(saved.tasks, nowMs);
+      state.mooc.updatedAt = updatedAt;
+      state.mooc.fromCache = false;
+      state.mooc.loaded = true;
+      queueMoocReminder(memberId, state.mooc.tasks, nowMs);
+      if (manual && !silent) setNotice(`已同步 ${saved.courses.length} 门在修慕课（已自动排除已结束课程）`, "success");
+      return true;
+    } catch (error) {
+      if (error?.authRequired) {
+        state.mooc.loggedIn = false;
+        state.mooc.authRequired = true;
+      } else {
+        state.mooc.error = error?.message || "慕课接口暂时不可用";
+      }
+      state.mooc.fromCache = Boolean(state.mooc.courses.length || state.mooc.tasks.length);
+      state.mooc.tasks = moocClassifyAndSortTasks(state.mooc.tasks, nowMs);
+      if (state.mooc.tasks.length) {
+        queueMoocReminder(state.mooc.memberId || "default", state.mooc.tasks, nowMs);
+      }
+      if (manual && !silent) setNotice(state.mooc.authRequired ? "慕课登录已过期，当前展示缓存。" : (state.mooc.error || "慕课同步失败，继续展示缓存。"), "info");
+      if (state.mooc.authRequired && state.moocAuth.hasSaved && state.moocAuth.autoLogin && !moocAutoLoginAttemptedForFailure) {
+        moocAutoLoginAttemptedForFailure = true;
+        window.setTimeout(() => triggerMoocAutoLogin({ background: true }), 0);
+      }
+      return false;
+    } finally {
+      state.mooc.loading = false;
+      render();
+    }
+  };
+
+  moocRefreshInFlight = run().finally(() => {
+    moocRefreshInFlight = null;
+  });
+  return moocRefreshInFlight;
+}
+
+function renderMoocReminderModal() {
+  const pending = currentMoocReminder();
+  if (!pending) return "";
+  const rows = pending.rows.slice(0, 10).map((row) => {
+    const kindText = row.kind === "homework" ? "作业" : row.kind === "exam" ? "考试" : "测验";
+    const spocTag = row.sourceKind === "spoc" ? "SPOC 叠加" : row.sourceKind === "spoc-origin" ? "SPOC 源课" : "MOOC";
+    const deadlineLabel = row.activeDeadline ? moocFormatTimestamp(row.activeDeadline) : "无明确截止";
+    const meta = [row.courseName, spocTag, kindText, deadlineLabel, row.countdownText].filter(Boolean).join(" · ");
+    const rowPhase = row.manualPhase === "peer-review" || row.statusKey === "peer-review" ? "peer-review" : "submit";
+    return `<article class="new-score-reminder-row new-exam-reminder-row"><div><strong>${escapeHtml(row.title || "未命名任务")}</strong><small>${escapeHtml(meta)}</small></div><div class="mooc-reminder-side"><span class="new-exam-reminder-badge ${row.urgent ? "exam-status-today" : "exam-status-upcoming"}">${escapeHtml(row.reminderReason || row.statusLabel)}</span><button class="button button-ghost button-small" type="button" data-action="mark-mooc-done-from-reminder" data-mooc-tid="${escapeHtml(String(row.tid))}" data-mooc-phase="${rowPhase}">${rowPhase === "peer-review" ? "标为已互评" : "标为完成"}</button></div></article>`;
+  }).join("");
+  return `<div class="modal-backdrop" role="presentation" data-mooc-reminder-scope="${escapeHtml(pending.scope)}"><section class="detail-modal new-score-reminder-modal" role="dialog" aria-modal="true" aria-label="慕课测验与作业提醒">${SHEET_HANDLE_MARKUP}<div class="detail-modal-head"><div><p class="eyebrow">MOOC REMINDER</p><h3>慕课测验与作业提醒</h3><p class="muted">${pending.rows.length} 项需要关注的任务${state.mooc.authRequired ? "（基于本地缓存）" : ""}</p></div><button class="button button-primary detail-modal-close" type="button" data-action="acknowledge-mooc-reminder">知道了</button></div><div class="new-score-reminder-list">${rows}</div><div class="schedule-export-actions"><button class="button button-ghost" type="button" data-action="go-mooc-from-reminder">查看慕课作业</button><button class="button button-primary" type="button" data-action="acknowledge-mooc-reminder">知道了</button></div><div class="settings-callout new-score-reminder-note"><strong>只读与主动提醒说明</strong><span>仅调用只读列表接口，绝不自动点开任何测验或作业；未能确认完成的任务会在截止前 2 天与 1 天主动提醒，也可随时手动标为完成。</span></div></section></div>`;
+}
+
+function moocShortDateText(ms) {
+  const value = Number(ms || 0);
+  if (!value) return "待定";
+  const d = new Date(value);
+  if (!Number.isFinite(d.getTime())) return "待定";
+  return `${d.getMonth() + 1}/${d.getDate()}`;
+}
+
+function moocShortTimeText(ms) {
+  const value = Number(ms || 0);
+  if (!value) return "";
+  const d = new Date(value);
+  if (!Number.isFinite(d.getTime())) return "";
+  return `${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}`;
+}
+
+function renderOverviewDateTile({ day = "—", month = "待定", sub = "", tone = "" } = {}) {
+  const toneClass = tone ? ` is-${tone}` : "";
+  return `<span class="overview-date-tile${toneClass}"><strong>${escapeHtml(day || "—")}</strong><span>${escapeHtml(month || "待定")}</span>${sub ? `<em>${escapeHtml(sub)}</em>` : ""}</span>`;
+}
+
+function renderMoocOverviewSection() {
+  const tasks = moocClassifyAndSortTasks(state.mooc.tasks || []);
+  const pending = tasks.filter((t) => ["todo", "peer-review"].includes(t.statusKey));
+  if (!state.mooc.courses.length && !pending.length) {
+    const authHint = state.mooc.authRequired
+      ? "中国大学 MOOC 会话已过期；连接后可同步在修课程与 SPOC 测验作业提醒。"
+      : "连接中国大学 MOOC 账号后，可同步在修课程（含 SPOC）测验与作业截止提醒。";
+    return `<section class="overview-section mooc-overview-section"><div class="overview-section-header"><h3>慕课测验与作业</h3><button class="button button-link" type="button" data-action="view-mooc">查看全部</button></div><div class="mooc-overview-auth"><span>${escapeHtml(authHint)}</span><button class="button button-primary button-small" type="button" data-action="open-mooc-account-modal">${state.moocAuth.hasSaved ? "管理 / 重登" : "记住并登录"}</button></div></section>`;
+  }
+  const preview = pending.slice(0, 3);
+  const nowMs = Date.now();
+  const body = preview.length
+    ? `<div class="overview-list mooc-overview-list">${preview.map((row) => {
+      const kindText = row.kind === "homework" ? "作业" : row.kind === "exam" ? "考试" : "测验";
+      const spocText = row.sourceKind === "spoc" ? "SPOC" : "";
+      const timeText = row.activeDeadline ? moocShortTimeText(row.activeDeadline) : "";
+      const dl = row.activeDeadline ? new Date(Number(row.activeDeadline)) : null;
+      const validDl = dl && Number.isFinite(dl.getTime());
+      const meta = [row.courseName, spocText, kindText, validDl ? "" : timeText].filter(Boolean).join(" · ");
+      const remMs = row.activeDeadline ? Number(row.activeDeadline) - nowMs : Number.MAX_SAFE_INTEGER;
+      const tone = remMs > 0 && remMs <= MOOC_REMIND_1D_WINDOW_MS ? "danger" : (row.urgent || (remMs > 0 && remMs <= MOOC_REMIND_2D_WINDOW_MS)) ? "warning" : "";
+      const tile = renderOverviewDateTile({
+        day: validDl ? String(dl.getDate()) : "—",
+        month: validDl ? `${dl.getMonth() + 1}月` : "待定",
+        sub: timeText,
+        tone
+      });
+      const compactCountdown = String(row.countdownText || row.statusLabel).replace(/^截止剩\s*/, "剩 ");
+      return `<button class="overview-list-row mooc-overview-row" type="button" data-action="view-mooc">${tile}<span class="overview-list-copy"><strong>${escapeHtml(row.title)}</strong><span>${escapeHtml(meta)}</span></span><span class="overview-status-pill${tone ? ` is-${tone}` : ""}">${escapeHtml(compactCountdown)}</span></button>`;
+    }).join("")}</div>`
+    : `<div class="overview-list"><div class="overview-empty overview-empty-compact">在修 ${state.mooc.courses.length} 门慕课暂无待完成任务${state.mooc.authRequired ? "（缓存）" : ""}</div></div>`;
+  const rightAction = pending.length ? `查看全部 (${pending.length})` : "查看全部";
+  return `<section class="overview-section mooc-overview-section"><div class="overview-section-header"><h3>慕课测验与作业</h3><button class="button button-link" type="button" data-action="view-mooc">${escapeHtml(rightAction)}</button></div>${body}</section>`;
+}
+
+function renderMoocTaskCard(task) {
+  const kindText = task.kind === "homework" ? "主观作业" : task.kind === "exam" ? "考试" : "客观测验";
+  const spocBadge = task.sourceKind === "spoc"
+    ? `<span class="mooc-badge mooc-badge-spoc">SPOC 叠加</span>`
+    : "";
+  const statusClass = task.urgent
+    ? "is-urgent"
+    : task.manualDone
+      ? "is-done is-manual"
+      : task.statusKey === "done"
+        ? "is-done"
+        : "";
+  const cardClass = task.statusKey === "done"
+    ? "is-done"
+    : task.statusKey === "overdue"
+      ? "is-overdue"
+      : task.statusKey === "peer-review"
+        ? "is-peer-review"
+        : task.urgent
+          ? "is-urgent"
+          : "";
+  const dateObj = task.activeDeadline ? new Date(Number(task.activeDeadline)) : null;
+  const validDate = dateObj && Number.isFinite(dateObj.getTime());
+  const timeLabel = validDate ? moocShortTimeText(task.activeDeadline) : "";
+  const deadlineCompact = validDate
+    ? `${dateObj.getMonth() + 1}/${dateObj.getDate()}${timeLabel ? ` ${timeLabel}` : ""}`
+    : "无截止";
+  const chapterRaw = String(task.chapterName || "").trim();
+  const titleStr = String(task.title || "");
+  const dedupChapter = chapterRaw && !titleStr.includes(chapterRaw) ? chapterRaw : "";
+  const metaParts = [
+    task.courseName,
+    dedupChapter,
+    task.kind === "quiz" && task.totalTryCount
+      ? `${task.usedTryCount ?? 0}/${task.totalTryCount} 次`
+      : ""
+  ].filter(Boolean);
+  const peerWindowMarkup = task.kind === "homework" && task.evaluateStart && task.evaluateEnd
+    ? `<div class="mooc-ticket-peer-line">互评 ${escapeHtml(moocShortDateText(task.evaluateStart))}–${escapeHtml(moocShortDateText(task.evaluateEnd))}</div>`
+    : "";
+  const activePhase = task.manualPhase === "peer-review" ? "peer-review" : "submit";
+  const tidAttr = escapeHtml(String(task.tid));
+  const actionLabel = activePhase === "peer-review" ? "标为已互评" : "标为完成";
+  const isTornDone = task.statusKey === "done";
+  const perfHoles = `<div class="mooc-ticket-perf" aria-hidden="true">${[0, 1, 2, 3, 4, 5, 6].map((idx) => `<span class="mooc-perf-hole" style="--hole-i: ${idx}"></span>`).join("")}</div>`;
+  const countdownText = String(task.countdownText || "").trim();
+  const showCountdown = Boolean(countdownText && countdownText !== String(task.statusLabel || "").trim());
+  const stubSection = !isTornDone
+    ? `${perfHoles}<button class="mooc-ticket-stub mooc-manual-btn" type="button" data-action="toggle-mooc-manual-done" data-mooc-tid="${tidAttr}" data-mooc-phase="${activePhase}" data-tear-stub="1" aria-label="撕掉副票${escapeHtml(actionLabel)}"><svg class="mooc-tear-icon" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="6" cy="6" r="3"/><circle cx="6" cy="18" r="3"/><path d="M20 4 8.12 15.88M14.47 14.48 20 20M8.12 8.12 12 12"/></svg><span class="mooc-stub-title">${escapeHtml(actionLabel)}</span><span class="mooc-stub-hint">撕下副票</span></button>`
+    : `<div class="mooc-ticket-torn-panel"><span class="mooc-ticket-torn-badge">${task.manualDone ? "已撕票" : "已归档"}</span>${task.manualDone ? `<button class="button button-ghost button-small mooc-manual-btn is-undo mooc-ticket-undo-btn" type="button" data-action="toggle-mooc-manual-done" data-mooc-tid="${tidAttr}" data-mooc-phase="${activePhase}">撤销完成</button>` : ""}</div>`;
+  return `<article class="mooc-task-card mooc-ticket-card ${cardClass}${isTornDone ? " is-torn" : ""}"><div class="mooc-ticket-body"><div class="mooc-ticket-head"><div class="mooc-task-badges"><span class="mooc-badge mooc-badge-kind">${escapeHtml(kindText)}</span>${spocBadge}<span class="mooc-badge mooc-badge-status ${statusClass}">${escapeHtml(task.statusLabel)}</span></div><span class="mooc-ticket-deadline">${escapeHtml(deadlineCompact)}</span></div><strong class="mooc-ticket-title">${escapeHtml(task.title)}</strong>${peerWindowMarkup}<div class="mooc-ticket-foot"><span class="mooc-task-meta">${escapeHtml(metaParts.join(" · "))}</span>${showCountdown ? `<span class="mooc-task-countdown">${escapeHtml(countdownText)}</span>` : ""}</div></div>${stubSection}</article>`;
+}
+
+function renderMooc() {
+  const nowMs = Date.now();
+  const courses = (state.mooc.courses || []).filter((c) => moocIsCourseActive(c, nowMs));
+  const allTasks = moocClassifyAndSortTasks(state.mooc.tasks || [], nowMs);
+  const spocCourseCount = courses.filter((c) => c.isSpoc).length;
+  const todoTasks = allTasks.filter((t) => ["todo", "peer-review", "upcoming"].includes(t.statusKey));
+  const spocTasks = allTasks.filter((t) => t.sourceKind === "spoc");
+  const doneTasks = allTasks.filter((t) => t.statusKey === "done");
+
+  let filtered = allTasks;
+  if (state.mooc.filter === "todo") filtered = todoTasks;
+  else if (state.mooc.filter === "spoc") filtered = spocTasks;
+  else if (state.mooc.filter === "done") filtered = doneTasks;
+
+  if (state.mooc.courseFilter && state.mooc.courseFilter !== "all") {
+    filtered = filtered.filter((t) => String(t.courseTermId || t.termId) === String(state.mooc.courseFilter));
+  }
+  const q = String(state.mooc.search || "").trim().toLowerCase();
+  if (q) {
+    filtered = filtered.filter((t) => `${t.courseName} ${t.chapterName} ${t.title}`.toLowerCase().includes(q));
+  }
+
+  const cacheBanner = (state.mooc.authRequired || state.mooc.error) && (courses.length || allTasks.length)
+    ? `<div class="mooc-cache-banner" role="status"><div><strong>${state.mooc.authRequired ? "中国大学 MOOC 登录已过期" : "同步遇到网络问题"}</strong><span>当前保留上次同步的本地缓存（${escapeHtml(moocCacheStatusText())}）；${state.moocAuth.status ? escapeHtml(state.moocAuth.status) : "可点击右侧重新登录并同步。"}</span></div><div class="mooc-summary-actions">${state.moocAuth.hasSaved ? `<button class="button button-primary button-small" type="button" data-action="auto-login-mooc" ${state.moocAuth.loggingIn ? "disabled" : ""}>${state.moocAuth.loggingIn ? "正在登录…" : "自动重登（电脑版）"}</button>` : ""}<button class="button button-ghost button-small" type="button" data-action="open-mooc-account-modal">${state.moocAuth.hasSaved ? "管理账号" : "记住账号并登录"}</button><button class="button button-ghost button-small" type="button" data-action="open-mooc-login">电脑版登录页</button></div></div>`
+    : "";
+
+  const authEmpty = !courses.length && !allTasks.length
+    ? `<div class="panel">${emptyCard(
+      state.mooc.loading ? "正在同步中国大学 MOOC…" : "尚未同步慕课测验与作业",
+      state.mooc.authRequired
+        ? "未检测到有效的中国大学 MOOC 登录会话。可记住账号密码自动使用电脑版登录，或在打开电脑版登录页手动完成后回来点“立即同步”。"
+        : "统一汇总中国大学 MOOC 与 SPOC（含同步源课与叠加任务）测验和作业，并自动排除已结束课程。",
+      `<div class="button-row"><button class="button button-primary" type="button" data-action="open-mooc-account-modal">${state.moocAuth.hasSaved ? `慕课账号 (${escapeHtml(state.moocAuth.maskedAccount)})` : "记住慕课账号密码"}</button>${state.moocAuth.hasSaved ? `<button class="button button-ghost" type="button" data-action="auto-login-mooc" ${state.moocAuth.loggingIn ? "disabled" : ""}>${state.moocAuth.loggingIn ? "正在登录…" : "自动登录（电脑版）"}</button>` : `<button class="button button-ghost" type="button" data-action="open-mooc-login">电脑版登录页</button>`}<button class="button button-ghost" type="button" data-action="refresh-mooc" ${state.mooc.loading ? "disabled" : ""}>${state.mooc.loading ? "正在同步…" : "立即同步"}</button></div>`
+    )}</div>`
+    : "";
+
+  let contentMarkup = authEmpty;
+  if (courses.length || allTasks.length) {
+    const courseOptions = courses.map((c) => `<option value="${escapeHtml(String(c.termId))}" ${String(state.mooc.courseFilter) === String(c.termId) ? "selected" : ""}>${escapeHtml(c.name)}${c.isSpoc ? " (SPOC)" : ""}</option>`).join("");
+    const activeItems = filtered.filter((t) => ["todo", "peer-review", "upcoming"].includes(t.statusKey));
+    const doneItems = filtered.filter((t) => t.statusKey === "done");
+    const overdueItems = filtered.filter((t) => t.statusKey === "overdue");
+    const showActiveList = state.mooc.filter !== "done"
+      ? (activeItems.length
+        ? `<div class="mooc-task-list">${activeItems.map(renderMoocTaskCard).join("")}</div>`
+        : state.mooc.filter === "todo"
+          ? `<div class="schedule-note">当前筛选下没有待完成或互评中的任务。</div>`
+          : "")
+      : "";
+    const doneSection = doneItems.length
+      ? (state.mooc.filter === "done"
+        ? `<div class="mooc-task-list">${doneItems.map(renderMoocTaskCard).join("")}</div>`
+        : `<details class="mooc-task-group mooc-done-group"${state.mooc.doneOpen || q ? " open" : ""}><summary>已完成 / 已提交（${doneItems.length}）</summary><div class="mooc-task-list">${doneItems.map(renderMoocTaskCard).join("")}</div></details>`)
+      : "";
+    const overdueSection = overdueItems.length
+      ? `<details class="mooc-task-group mooc-overdue-group"${state.mooc.overdueOpen || q ? " open" : ""}><summary>已截止·未提交（${overdueItems.length}）</summary><div class="mooc-task-list">${overdueItems.map(renderMoocTaskCard).join("")}</div></details>`
+      : "";
+    const emptyFiltered = !filtered.length ? `<div class="schedule-note">没有匹配的慕课任务。</div>` : "";
+
+    const moocSearchHtml = wrapSearchInputMarkup(`<input id="moocSearchInput" data-mooc-search="1" value="${escapeHtml(state.mooc.search)}" placeholder="搜索课程、章节或任务名" />`, Boolean(String(state.mooc.search || "").trim()));
+    contentMarkup = `<div class="panel"><div class="mooc-summary-bar"><div class="mooc-summary-stats"><strong>在修 ${renderRollingNumberMarkup(courses.length)} 门课程${spocCourseCount ? `（含 ${spocCourseCount} 门 SPOC）` : ""} · 待办 ${renderRollingNumberMarkup(todoTasks.length)} 项</strong><span>${escapeHtml(moocCacheStatusText())} · 已结束课程已自动排除</span></div><div class="mooc-summary-actions"><button class="button button-primary button-small" type="button" data-action="refresh-mooc" ${state.mooc.loading ? "disabled" : ""}>${state.mooc.loading ? "同步中…" : "刷新慕课"}</button><button class="button button-ghost button-small" type="button" data-action="open-mooc-account-modal">${state.moocAuth.hasSaved ? `账号 (${escapeHtml(state.moocAuth.maskedAccount)})` : "记住账号"}</button><button class="button button-ghost button-small" type="button" data-action="open-mooc-login">打开电脑版慕课</button></div></div><div class="mooc-filter-row"><div class="mooc-filter-tabs kokonut-segmented" data-seg-key="mooc-filter" role="tablist" aria-label="任务筛选"><button class="button ${state.mooc.filter === "todo" ? "is-active" : ""}" type="button" role="tab" aria-selected="${state.mooc.filter === "todo"}" data-action="set-mooc-filter" data-mooc-filter="todo">待办 (${todoTasks.length})</button><button class="button ${state.mooc.filter === "spoc" ? "is-active" : ""}" type="button" role="tab" aria-selected="${state.mooc.filter === "spoc"}" data-action="set-mooc-filter" data-mooc-filter="spoc">SPOC (${spocTasks.length})</button><button class="button ${state.mooc.filter === "done" ? "is-active" : ""}" type="button" role="tab" aria-selected="${state.mooc.filter === "done"}" data-action="set-mooc-filter" data-mooc-filter="done">已完成 (${doneTasks.length})</button><button class="button ${state.mooc.filter === "all" ? "is-active" : ""}" type="button" role="tab" aria-selected="${state.mooc.filter === "all"}" data-action="set-mooc-filter" data-mooc-filter="all">全部 (${allTasks.length})</button></div><div class="mooc-filter-inputs"><select id="moocCourseFilter" aria-label="按课程筛选"><option value="all" ${state.mooc.courseFilter === "all" ? "selected" : ""}>全部在修课程</option>${courseOptions}</select>${moocSearchHtml}</div></div>${showActiveList}${doneSection}${overdueSection}${emptyFiltered}<p class="mooc-safety-note">安全承诺：仅调用只读列表与状态接口，绝不会自动点开或开始任何测验与作业；“课程列表”仅打开课程测试列表页。</p></div>`;
+  }
+
+  return `<div class="mooc-page">${sectionHeading("慕课测验与作业", "")}${cacheBanner}${contentMarkup}${renderMoocReminderModal()}${renderMoocAccountModal()}</div>`;
+}
+
+globalThis.__onAndroidMoocClosed = () => {
+  refreshMoocTasks({ manual: true, silent: true });
+};
 
 function personalCacheStatusText() {
   if (!IS_ANDROID_APP) return "";
@@ -1073,18 +3338,46 @@ function personalCacheStatusText() {
   return `${stored}${time ? ` · 保存于 ${time}` : ""}${schedule ? `；${schedule}` : ""}${state.personalCache.recoveredPrevious ? "；已恢复上一份有效缓存，请联网刷新" : ""}`;
 }
 
+function dedupeCachedScheduleDetails(details) {
+  const merged = [];
+  const mergedIndex = buildCourseIdentityIndex([], false);
+  const score = (row) => (row?.teachingClassId ? 2 : 0) + (extractClockText(row?.time) ? 1 : 0);
+  (Array.isArray(details) ? details : []).forEach((detail) => {
+    if (!detail || typeof detail !== "object") return;
+    const slot = findInCourseIdentityIndex(mergedIndex, detail, (entry) => sameCourse(entry.row, detail));
+    if (!slot) {
+      const next = { ...detail };
+      const entry = { index: merged.length, row: next };
+      merged.push(next);
+      addToCourseIdentityIndex(mergedIndex, next, entry);
+      return;
+    }
+    const existing = slot.row;
+    if (score(detail) > score(existing)) {
+      const preferred = { ...detail };
+      mergeCourseFields(preferred, existing);
+      slot.row = preferred;
+      merged[slot.index] = preferred;
+    } else {
+      mergeCourseFields(existing, detail);
+    }
+  });
+  return merged;
+}
+
 function applyCachedTermSnapshot(termCode, fallback = null) {
   const snapshot = state.personalCache.workingSnapshots?.[termCode] || state.personalCache.termSnapshots?.[termCode] || fallback;
   if (!snapshot || typeof snapshot !== "object") return false;
   const base = emptyPersonalData();
   const projection = linkScheduleRecords(
-    normalizeCachedCourseRows(snapshot.courses), normalizeCachedCourseRows(snapshot.scheduleDetail)
+    normalizeCachedCourseRows(snapshot.courses),
+    dedupeCachedScheduleDetails(normalizeCachedCourseRows(snapshot.scheduleDetail))
   );
   state.data = {
     ...base,
     ...snapshot,
     scores: Array.isArray(snapshot.scores) ? snapshot.scores : [],
-    exams: Array.isArray(snapshot.exams) ? snapshot.exams : [],
+    exams: Array.isArray(snapshot.exams) ? normalizeCachedExamRows(snapshot.exams) : [],
     courses: projection.courses,
     scheduleDetail: projection.scheduleDetail,
     allScores: Array.isArray(state.personalCache.allScores)
@@ -1110,7 +3403,7 @@ function restoreMissingPersonalCache(view = state.view) {
   // with older disk rows, and never borrow another term/account's snapshot.
   for (const domain of ["scores", "exams"]) {
     if (!state.data[domain].length && Array.isArray(cached[domain]) && cached[domain].length) {
-      state.data[domain] = cached[domain];
+      state.data[domain] = domain === "exams" ? normalizeCachedExamRows(cached[domain]) : cached[domain];
     }
   }
   if (!state.data.allScores.length && state.personalCache.allScores?.length) state.data.allScores = state.personalCache.allScores;
@@ -1128,11 +3421,11 @@ function hasCachedPersonalDomain(domain) {
 }
 
 function renderRefreshProgress() {
-  const hasContent = !state.fatalError && !document.querySelector?.(".modal-backdrop") && (
+  const hasContent = !state.fatalError && (
     state.view === "scores" ? (state.data.scores.length || hasCachedPersonalDomain("scores")) : state.view === "exams" ? (state.data.exams.length || hasCachedPersonalDomain("exams"))
     : ["overview", "personal"].includes(state.view) && (state.data.courses.length || localScheduleItemsForTerm(state.termCode).length));
-  // Refreshing existing rows changes only the progress indicator. Keep the
-  // DOM, scroll position and focused controls until new data actually arrives.
+  // Refreshing existing rows or updating progress while a reminder/detail modal
+  // is open must keep the DOM intact until new data actually arrives.
   if (hasContent && renderedPageView === state.view) syncPageLoadingIndicator();
   else render();
 }
@@ -1213,34 +3506,116 @@ function persistPersonalCache() {
   const requestId = `${Date.now()}-${++personalCacheWriteSequence}`;
   try {
     if (typeof api?.cacheBeginWrite !== "function") throw new Error("请更新安装包以启用可靠缓存保存");
-    const current = cacheTermSnapshot();
-    const snapshots = state.personalCache.needsMigration
+    const current = cacheTermSnapshotCore();
+    const needsMigration = Boolean(state.personalCache.needsMigration);
+    const snapshots = needsMigration
       ? Object.fromEntries(Object.entries(state.personalCache.termSnapshots).map(([term, value]) => [term, cacheTermSnapshot(value)])) : {};
     snapshots[state.termCode] = current;
-    const payload = {
-      schema: PERSONAL_CACHE_SCHEMA, schemaVersion: 3, savedAt: new Date().toISOString(),
-      studentId: String(state.studentId), termCode: state.termCode,
-      terms: state.terms.map(term => ({ code: term.code, name: term.name })),
-      allScores: cacheSafeValue(state.data.allScores) || [],
-      termSnapshots: snapshots, scoreDetails: cacheSafeValue(state.personalCache.scoreDetails) || {}
-    };
-    const serialized = JSON.stringify(payload);
-    if (new Blob([serialized]).size > PERSONAL_CACHE_MAX_BYTES) throw new Error("数据超过保存上限，原缓存已保留，未截断课程");
+
+    const rawAllScores = state.data.allScores;
+    let safeAllScores;
+    if (cachedSafeAllScoresMemo && shallowArrayMatches(rawAllScores, cachedSafeAllScoresMemo.input)) {
+      safeAllScores = cachedSafeAllScoresMemo.output;
+    } else {
+      safeAllScores = cacheSafeValue(rawAllScores) || [];
+      cachedSafeAllScoresMemo = {
+        input: Array.isArray(rawAllScores) ? rawAllScores.slice() : rawAllScores,
+        output: safeAllScores
+      };
+    }
+
+    const rawScoreDetails = state.personalCache.scoreDetails;
+    const scoreDetailKeys = rawScoreDetails && typeof rawScoreDetails === "object" ? Object.keys(rawScoreDetails).length : 0;
+    let safeScoreDetails;
+    if (cachedSafeScoreDetailsMemo
+      && cachedSafeScoreDetailsMemo.input === rawScoreDetails
+      && cachedSafeScoreDetailsMemo.keyCount === scoreDetailKeys) {
+      safeScoreDetails = cachedSafeScoreDetailsMemo.output;
+    } else {
+      safeScoreDetails = cacheSafeValue(rawScoreDetails) || {};
+      cachedSafeScoreDetailsMemo = {
+        input: rawScoreDetails,
+        keyCount: scoreDetailKeys,
+        output: safeScoreDetails
+      };
+    }
+
+    const savedAt = new Date().toISOString();
+    const studentIdStr = String(state.studentId);
+    const termCodeStr = state.termCode;
+    const canUseTemplate = !needsMigration
+      && persistPayloadTemplateMemo
+      && persistPayloadTemplateMemo.snapshotRef === current
+      && persistPayloadTemplateMemo.safeAllScores === safeAllScores
+      && persistPayloadTemplateMemo.safeScoreDetails === safeScoreDetails
+      && persistPayloadTemplateMemo.studentId === studentIdStr
+      && persistPayloadTemplateMemo.termCode === termCodeStr
+      && shallowArrayMatches(state.terms, persistPayloadTemplateMemo.terms);
+
+    let serialized;
+    if (canUseTemplate) {
+      serialized = persistPayloadTemplateMemo.prefix + JSON.stringify(savedAt) + persistPayloadTemplateMemo.suffix;
+    } else {
+      const terms = state.terms.map(term => ({ code: term.code, name: term.name }));
+      if (!needsMigration) {
+        const sentinel = `__ZZDD_SAVED_AT_${requestId}__`;
+        const templatePayload = {
+          schema: PERSONAL_CACHE_SCHEMA, schemaVersion: 3, savedAt: sentinel,
+          studentId: studentIdStr, termCode: termCodeStr,
+          terms,
+          allScores: safeAllScores,
+          termSnapshots: snapshots, scoreDetails: safeScoreDetails
+        };
+        const templateJson = JSON.stringify(templatePayload);
+        const marker = JSON.stringify(sentinel);
+        const markerIdx = templateJson.indexOf(marker);
+        if (markerIdx >= 0) {
+          const prefix = templateJson.slice(0, markerIdx);
+          const suffix = templateJson.slice(markerIdx + marker.length);
+          persistPayloadTemplateMemo = {
+            snapshotRef: current,
+            safeAllScores,
+            safeScoreDetails,
+            studentId: studentIdStr,
+            termCode: termCodeStr,
+            terms: state.terms.slice(),
+            prefix,
+            suffix
+          };
+          serialized = prefix + JSON.stringify(savedAt) + suffix;
+        } else {
+          serialized = templateJson;
+        }
+      } else {
+        serialized = JSON.stringify({
+          schema: PERSONAL_CACHE_SCHEMA, schemaVersion: 3, savedAt,
+          studentId: studentIdStr, termCode: termCodeStr,
+          terms,
+          allScores: safeAllScores,
+          termSnapshots: snapshots, scoreDetails: safeScoreDetails
+        });
+      }
+    }
+
+    if (serialized.length * 4 > PERSONAL_CACHE_MAX_BYTES && new Blob([serialized]).size > PERSONAL_CACHE_MAX_BYTES) {
+      throw new Error("数据超过保存上限，原缓存已保留，未截断课程");
+    }
     const confirm = reply => {
+      if (reply === '{"ok":true}') return { ok: true };
       const result = JSON.parse(reply);
       if (!result.ok) throw new Error(result.error || "保存失败，原缓存已保留");
       return result;
     };
-    confirm(api.cacheBeginWrite(requestId, payload.studentId, serialized.length));
+    confirm(api.cacheBeginWrite(requestId, studentIdStr, serialized.length));
     for (let offset = 0; offset < serialized.length; offset += PERSONAL_CACHE_CHUNK_CHARS) {
       confirm(api.cacheWriteChunk(requestId, offset, serialized.slice(offset, offset + PERSONAL_CACHE_CHUNK_CHARS)));
     }
     const committed = confirm(api.cacheCommitWrite(requestId));
     if (committed.requestId !== requestId) throw new Error("保存回执不匹配，尚未确认缓存");
-    state.personalCache.termSnapshots = { ...state.personalCache.termSnapshots, ...payload.termSnapshots };
-    state.personalCache.allScores = payload.allScores;
-    state.personalCache.savedAt = payload.savedAt;
-    state.personalCache.studentId = payload.studentId;
+    state.personalCache.termSnapshots = { ...state.personalCache.termSnapshots, ...snapshots };
+    state.personalCache.allScores = safeAllScores;
+    state.personalCache.savedAt = savedAt;
+    state.personalCache.studentId = studentIdStr;
     state.personalCache.available = true;
     state.personalCache.source = state.connected ? "network" : "cache";
     state.personalCache.saveError = "";
@@ -1547,6 +3922,212 @@ function bindNativeEcodeScroll() {
   setNativeEcodePlaceholderHidden(state.mobileShell.campusHeaderState !== CAMPUS_HEADER_VISIBLE);
 }
 
+const ESCAPE_HTML_TEST_RE = /[&<>"']/;
+const ESCAPE_HTML_RE = /[&<>"']/g;
+const ESCAPE_HTML_MAP = { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" };
+
+function createBoundedCache(limit = 4096) {
+  const map = new Map();
+  return {
+    get(key) {
+      return map.get(key);
+    },
+    has(key) {
+      return map.has(key);
+    },
+    set(key, value) {
+      if (map.size >= limit) map.clear();
+      map.set(key, value);
+      return value;
+    },
+    clear() {
+      map.clear();
+    }
+  };
+}
+
+function shallowArrayMatches(left, right) {
+  if (left === right) return true;
+  if (!Array.isArray(left) || !Array.isArray(right) || left.length !== right.length) return false;
+  for (let i = 0; i < left.length; i += 1) {
+    if (left[i] !== right[i]) return false;
+  }
+  return true;
+}
+
+const comparableCourseIdentityCache = new Map();
+const comparableTeacherTokensCache = new Map();
+const cleanTeacherTextCache = new Map();
+const parseDayCache = new Map();
+const parseSectionRangeCache = new Map();
+const extractClockTextCache = new Map();
+const splitCampusLocationCache = new Map();
+const scheduleLocationPartsCache = new Map();
+const parseCourseTextCache = new Map();
+const courseWeekNumbersTextCache = new Map();
+const curriculumComparableTextCache = new Map();
+const cacheSecretKeyDecisionCache = new Map();
+
+const courseWeekNumbersWeakCache = new WeakMap();
+const courseDayIndexWeakCache = new WeakMap();
+const courseSectionRangeWeakCache = new WeakMap();
+const courseLocationPartsWeakCache = new WeakMap();
+const localScheduleClockRangeWeakCache = new WeakMap();
+const filterRowHaystackWeakCache = new WeakMap();
+const courseListIndexWeakCache = new WeakMap();
+const scheduleDetailIndexWeakCache = new WeakMap();
+const arrangementDetailIndexWeakCache = new WeakMap();
+const scoreGroupWeakCache = new WeakMap();
+const curriculumCompletionWeakCache = new WeakMap();
+const localConflictMapWeakCache = new WeakMap();
+const cacheTermSnapshotWeakCache = new WeakMap();
+
+let schoolScheduleMemo = null;
+let mergedScheduleMemo = null;
+let curriculumProgressMemo = null;
+let prepareColorsMemo = null;
+let cachedSafeAllScoresMemo = null;
+let cachedSafeScoreDetailsMemo = null;
+let persistPayloadTemplateMemo = null;
+
+function courseWeekMask(course) {
+  const weeks = courseWeekNumbers(course);
+  if (!weeks.size) return { low: 0, high: 0, extra: false, size: 0 };
+  if (weeks._mask) return weeks._mask;
+  let low = 0;
+  let high = 0;
+  let extra = false;
+  for (const week of weeks) {
+    if (week >= 1 && week <= 30) low |= (1 << (week - 1));
+    else if (week >= 31 && week <= 60) high |= (1 << (week - 31));
+    else extra = true;
+  }
+  const mask = { low, high, extra, size: weeks.size };
+  weeks._mask = mask;
+  return mask;
+}
+
+function weekMasksOverlap(left, right) {
+  const leftMask = courseWeekMask(left);
+  const rightMask = courseWeekMask(right);
+  if (!leftMask.size || !rightMask.size) return true;
+  if ((leftMask.low & rightMask.low) !== 0 || (leftMask.high & rightMask.high) !== 0) return true;
+  if (!leftMask.extra && !rightMask.extra) return false;
+  const leftWeeks = courseWeekNumbers(left);
+  const rightWeeks = courseWeekNumbers(right);
+  for (const week of leftWeeks) {
+    if (rightWeeks.has(week)) return true;
+  }
+  return false;
+}
+
+function addToCourseIdentityIndex(index, item, value = item) {
+  if (!item || typeof item !== "object") return;
+  const nameKey = hasDisplayValue(item.name) ? comparableCourseIdentity(item.name) : "";
+  const codeKey = hasDisplayValue(item.code) ? comparableCourseIdentity(item.code) : "";
+  if (nameKey) {
+    let bucket = index.byName.get(nameKey);
+    if (!bucket) { bucket = []; index.byName.set(nameKey, bucket); }
+    bucket.push(value);
+  } else if (codeKey) {
+    let bucket = index.byCodeNoName.get(codeKey);
+    if (!bucket) { bucket = []; index.byCodeNoName.set(codeKey, bucket); }
+    bucket.push(value);
+  }
+  if (codeKey) {
+    let bucket = index.byCode.get(codeKey);
+    if (!bucket) { bucket = []; index.byCode.set(codeKey, bucket); }
+    bucket.push(value);
+  }
+  if (!nameKey && !codeKey) index.unkeyed.push(value);
+}
+
+function buildCourseIdentityIndex(rows, includeIndices = false) {
+  const index = {
+    byName: new Map(),
+    byCode: new Map(),
+    byCodeNoName: new Map(),
+    unkeyed: []
+  };
+  if (Array.isArray(rows)) {
+    for (let i = 0; i < rows.length; i += 1) {
+      const row = rows[i];
+      addToCourseIdentityIndex(index, row, includeIndices ? i : row);
+    }
+  }
+  return index;
+}
+
+function findInCourseIdentityIndex(index, candidate, predicate = null) {
+  if (!candidate || typeof candidate !== "object") return undefined;
+  const nameKey = hasDisplayValue(candidate.name) ? comparableCourseIdentity(candidate.name) : "";
+  const codeKey = hasDisplayValue(candidate.code) ? comparableCourseIdentity(candidate.code) : "";
+  if (nameKey) {
+    const bucket = index.byName.get(nameKey);
+    if (bucket) {
+      for (let i = 0; i < bucket.length; i += 1) {
+        const entry = bucket[i];
+        if (!predicate || predicate(entry)) return entry;
+      }
+    }
+    if (codeKey) {
+      const noNameBucket = index.byCodeNoName.get(codeKey);
+      if (noNameBucket) {
+        for (let i = 0; i < noNameBucket.length; i += 1) {
+          const entry = noNameBucket[i];
+          if (!predicate || predicate(entry)) return entry;
+        }
+      }
+    }
+    return undefined;
+  }
+  if (codeKey) {
+    const bucket = index.byCode.get(codeKey);
+    if (bucket) {
+      for (let i = 0; i < bucket.length; i += 1) {
+        const entry = bucket[i];
+        if (!predicate || predicate(entry)) return entry;
+      }
+    }
+  }
+  return undefined;
+}
+
+function findSameCourseInIndex(index, candidate) {
+  return findInCourseIdentityIndex(index, candidate, (existing) => sameCourse(existing, candidate));
+}
+
+function getCourseListIndex(courses) {
+  if (!Array.isArray(courses)) return null;
+  const cached = courseListIndexWeakCache.get(courses);
+  if (cached && shallowArrayMatches(courses, cached.snapshot)) return cached;
+  const byId = new Map();
+  const byObj = new Map();
+  for (let i = 0; i < courses.length; i += 1) {
+    const row = courses[i];
+    if (!row || typeof row !== "object") continue;
+    if (!byObj.has(row)) byObj.set(row, i);
+    if (row.courseId && !byId.has(row.courseId)) byId.set(row.courseId, i);
+  }
+  const entry = { snapshot: courses.slice(), byId, byObj };
+  courseListIndexWeakCache.set(courses, entry);
+  return entry;
+}
+
+function getScheduleDetailIndex(details) {
+  if (!Array.isArray(details)) return null;
+  const cached = scheduleDetailIndexWeakCache.get(details);
+  if (cached && shallowArrayMatches(details, cached.snapshot)) return cached;
+  const byObj = new Map();
+  for (let i = 0; i < details.length; i += 1) {
+    const row = details[i];
+    if (row && typeof row === "object" && !byObj.has(row)) byObj.set(row, i);
+  }
+  const entry = { snapshot: details.slice(), byObj };
+  scheduleDetailIndexWeakCache.set(details, entry);
+  return entry;
+}
+
 class ApiError extends Error {
   constructor(message, details = "", status = 0, options = {}) {
     super(message);
@@ -1575,12 +4156,9 @@ function displayValue(value, fallback = "—") {
 }
 
 function escapeHtml(value) {
-  return String(value ?? "")
-    .replaceAll("&", "&amp;")
-    .replaceAll("<", "&lt;")
-    .replaceAll(">", "&gt;")
-    .replaceAll('"', "&quot;")
-    .replaceAll("'", "&#39;");
+  const str = String(value ?? "");
+  if (!str || !ESCAPE_HTML_TEST_RE.test(str)) return str;
+  return str.replace(ESCAPE_HTML_RE, (ch) => ESCAPE_HTML_MAP[ch]);
 }
 
 function formatDate(value) {
@@ -1671,6 +4249,7 @@ function examCountdown(row) {
 }
 
 function examStatusClass(status) {
+  if (/未排考/.test(status)) return "exam-unarranged";
   if (/已结束/.test(status)) return "exam-ended";
   if (/今日/.test(status)) return "exam-today";
   return "exam-upcoming";
@@ -1680,7 +4259,7 @@ function sortExamRows(rows) {
   return [...rows].sort((left, right) => {
     const leftKey = left.sortKey || Number.MAX_SAFE_INTEGER;
     const rightKey = right.sortKey || Number.MAX_SAFE_INTEGER;
-    return leftKey - rightKey || String(left.name).localeCompare(String(right.name), "zh-CN");
+    return leftKey - rightKey || zhCnCollator.compare(String(left.name), String(right.name));
   });
 }
 
@@ -2047,12 +4626,38 @@ function pyfaUrl(root, path) {
   return shouldAttachWebVpnMarker() ? `${url}?${PYFA_TARGET_MARKER}` : url;
 }
 
+const preferredPortalOriginByAccess = new Map();
+const preferredKbRootByOrigin = new Map();
+const preferredExamRootByOrigin = new Map();
+const preferredScoreRootByOrigin = new Map();
+const inFlightFullScores = new Map();
+
+function recordPreferredPortalOrigin(url) {
+  const target = String(url || "");
+  if (target.startsWith(PORTAL_URL)) preferredPortalOriginByAccess.set(accessNetworkResolved, PORTAL_URL);
+  else if (target.startsWith(PORTAL_FALLBACK_URL)) preferredPortalOriginByAccess.set(accessNetworkResolved, PORTAL_FALLBACK_URL);
+}
+
+function orderedCandidateRoots(roots, preferredMap, scopeKey = PORTAL_URL) {
+  const preferred = preferredMap.get(scopeKey);
+  if (!preferred) return roots;
+  const index = roots.indexOf(preferred);
+  if (index <= 0) return roots;
+  return [preferred, ...roots.slice(0, index), ...roots.slice(index + 1)];
+}
+
 function portalUrlVariants(url) {
   const marker = "/jwapp/";
   const suffixIndex = String(url).indexOf(marker);
   if (suffixIndex < 0) return [url];
   const suffix = String(url).slice(suffixIndex);
-  return [...new Set([`${PORTAL_URL}${suffix}`, `${PORTAL_FALLBACK_URL}${suffix}`])];
+  const preferred = preferredPortalOriginByAccess.get(accessNetworkResolved);
+  if (preferred === PORTAL_FALLBACK_URL && PORTAL_FALLBACK_URL !== PORTAL_URL) {
+    return [`${PORTAL_FALLBACK_URL}${suffix}`, `${PORTAL_URL}${suffix}`];
+  }
+  return PORTAL_URL === PORTAL_FALLBACK_URL
+    ? [`${PORTAL_URL}${suffix}`]
+    : [`${PORTAL_URL}${suffix}`, `${PORTAL_FALLBACK_URL}${suffix}`];
 }
 
 function isAuthenticationUrl(url = "") {
@@ -2205,7 +4810,9 @@ async function requestJson(url, options = {}) {
   for (let index = 0; index < targets.length; index += 1) {
     const target = targets[index];
     try {
-      return await requestJsonOnce(target, options);
+      const payload = await requestJsonOnce(target, options);
+      recordPreferredPortalOrigin(target);
+      return payload;
     } catch (error) {
       lastError = error;
       const canRetryVariant = options.variantRetryPolicy === "retryable-only"
@@ -2260,27 +4867,60 @@ function postKb(path, body = {}, options = {}) {
 }
 
 async function postNativeScheduleDetail(termCode) {
-  const body = { XNXQDM: termCode, XQDM: "00" };
   let lastError = null;
-  for (const root of [KB_API_ROOT, KB_CONTEXT_ROOT, KBBP_API_ROOT, KBBP_CONTEXT_ROOT]) {
+  let emptyPayload = null;
+  const homeRequests = [
+    () => getHome("student/getMyScheduleDetail.do", { termCode }),
+    () => postHome("student/getMyScheduleDetail.do", { termCode })
+  ];
+  for (const send of homeRequests) {
     try {
-      return await requestJson(webVpnApiUrl(root, "api/wdkbcx/getMyScheduleDetail.do"), {
+      const payload = await send();
+      const inspected = inspectScheduleResponse({ status: "fulfilled", value: payload }, "grid");
+      if (inspected.ok && inspected.rows.length > 0) return payload;
+      if (inspected.ok) {
+        if (!emptyPayload) emptyPayload = payload;
+        break;
+      }
+      lastError = new ApiError(inspected.error || "个人课表网格接口返回无效");
+    } catch (error) {
+      lastError = error;
+    }
+  }
+
+  const body = { XNXQDM: termCode, XQDM: "00" };
+  const roots = orderedCandidateRoots([KB_API_ROOT, KB_CONTEXT_ROOT, KBBP_API_ROOT, KBBP_CONTEXT_ROOT], preferredKbRootByOrigin);
+  for (const root of roots) {
+    try {
+      const payload = await requestJson(webVpnApiUrl(root, "api/wdkbcx/getMyScheduleDetail.do"), {
         method: "POST",
         body,
         headers: { "X-Requested-With": "XMLHttpRequest" },
         includeFetchApi: false
       });
+      const inspected = inspectScheduleResponse({ status: "fulfilled", value: payload }, "grid");
+      if (inspected.ok && inspected.rows.length > 0) {
+        preferredKbRootByOrigin.set(PORTAL_URL, root);
+        return payload;
+      }
+      if (inspected.ok) {
+        if (!emptyPayload) emptyPayload = payload;
+      } else {
+        lastError = new ApiError(inspected.error || "个人课表网格接口返回无效");
+      }
     } catch (error) {
       lastError = error;
     }
   }
+  if (emptyPayload) return emptyPayload;
   throw lastError || new ApiError("个人课表网格接口请求失败");
 }
 
 async function postAllScheduleDetail(body) {
   let lastError = null;
   let emptyPayload = null;
-  for (const root of [KB_API_ROOT, KB_CONTEXT_ROOT, KBBP_API_ROOT, KBBP_CONTEXT_ROOT]) {
+  const roots = orderedCandidateRoots([KB_API_ROOT, KB_CONTEXT_ROOT, KBBP_API_ROOT, KBBP_CONTEXT_ROOT], preferredKbRootByOrigin);
+  for (const root of roots) {
     try {
       const payload = await requestJson(webVpnApiUrl(root, "api/qxkbcx/getScheduleDetail.do"), {
         method: "POST",
@@ -2289,7 +4929,10 @@ async function postAllScheduleDetail(body) {
         includeFetchApi: false,
         timeoutMs: ALL_SCHEDULE_REQUEST_TIMEOUT
       });
-      if (extractCourseRows(payload).some(isCourseDetailRow)) return payload;
+      if (extractCourseRows(payload).some(isCourseDetailRow)) {
+        preferredKbRootByOrigin.set(PORTAL_URL, root);
+        return payload;
+      }
       if (!emptyPayload) emptyPayload = payload;
     } catch (error) {
       lastError = error;
@@ -2302,7 +4945,8 @@ async function postAllScheduleDetail(body) {
 async function postAllScheduleList(body) {
   let lastError = null;
   let emptyPayload = null;
-  for (const root of [KB_API_ROOT, KB_CONTEXT_ROOT, KBBP_API_ROOT, KBBP_CONTEXT_ROOT]) {
+  const roots = orderedCandidateRoots([KB_API_ROOT, KB_CONTEXT_ROOT, KBBP_API_ROOT, KBBP_CONTEXT_ROOT], preferredKbRootByOrigin);
+  for (const root of roots) {
     try {
       const payload = await requestJson(webVpnApiUrl(root, "modules/dzymmx/cxkblbms.do"), {
         method: "POST",
@@ -2312,7 +4956,10 @@ async function postAllScheduleList(body) {
         timeoutMs: ALL_SCHEDULE_REQUEST_TIMEOUT
       });
       const pagedRows = findPagedCourseCollection(payload)?.rows || [];
-      if (pagedRows.length || extractCourseRows(payload).some(isCourseDetailRow)) return payload;
+      if (pagedRows.length || extractCourseRows(payload).some(isCourseDetailRow)) {
+        preferredKbRootByOrigin.set(PORTAL_URL, root);
+        return payload;
+      }
       if (!emptyPayload) emptyPayload = payload;
     } catch (error) {
       lastError = error;
@@ -2325,7 +4972,8 @@ async function postAllScheduleList(body) {
 async function postSportProjectList(body) {
   let lastError = null;
   let emptyPayload = null;
-  for (const root of [KB_API_ROOT, KB_CONTEXT_ROOT, KBBP_API_ROOT, KBBP_CONTEXT_ROOT]) {
+  const roots = orderedCandidateRoots([KB_API_ROOT, KB_CONTEXT_ROOT, KBBP_API_ROOT, KBBP_CONTEXT_ROOT], preferredKbRootByOrigin);
+  for (const root of roots) {
     try {
       const payload = await requestJson(webVpnApiUrl(root, "modules/qxkbcx/cxpxbxx.do"), {
         method: "POST",
@@ -2336,7 +4984,10 @@ async function postSportProjectList(body) {
       });
       const rows = findPagedCourseCollection(payload)?.rows
         || rowsOf(payload).filter((row) => hasDisplayValue(row?.TYXMDM_DISPLAY) || hasDisplayValue(row?.JXBID));
-      if (rows.length) return payload;
+      if (rows.length) {
+        preferredKbRootByOrigin.set(PORTAL_URL, root);
+        return payload;
+      }
       if (!emptyPayload) emptyPayload = payload;
     } catch (error) {
       lastError = error;
@@ -2372,6 +5023,35 @@ function postScore(path, body = {}) {
 
 function postScoreContext(path, body = {}) {
   return requestJson(apiUrl(SCORE_CONTEXT_ROOT, path), { method: "POST", body });
+}
+
+async function loadExamArrangement(termCode) {
+  const body = { XNXQDM: termCode };
+  const options = {
+    method: "POST",
+    body,
+    headers: { "X-Requested-With": "XMLHttpRequest" },
+    includeFetchApi: false
+  };
+  const targets = [
+    webVpnApiUrl(EXAM_API_ROOT, "api/wdks/queryMyExamArrangeMent.do"),
+    webVpnApiUrl(EXAM_CONTEXT_ROOT, "api/wdks/queryMyExamArrangeMent.do")
+  ];
+  if (shouldAttachWebVpnMarker()) {
+    targets.push(apiUrl(EXAM_API_ROOT, "api/wdks/queryMyExamArrangeMent.do"));
+  }
+  const ordered = orderedCandidateRoots(targets, preferredExamRootByOrigin);
+  let lastError = null;
+  for (const target of ordered) {
+    try {
+      const payload = await requestJson(target, options);
+      preferredExamRootByOrigin.set(PORTAL_URL, target);
+      return payload;
+    } catch (error) {
+      lastError = error;
+    }
+  }
+  throw lastError || new ApiError("考试安排明细接口请求失败");
 }
 
 function termCodeFromName(name) {
@@ -2591,21 +5271,92 @@ function findStudentId(payload, depth = 0) {
   return "";
 }
 
+let academicRoleSwitchPromise = null;
+let academicStudentRoleConfirmedAt = 0;
+const ACADEMIC_ROLE_CHECK_COOLDOWN_MS = 60 * 1000;
+
+function academicUserGroups(payload) {
+  const candidates = [
+    payload?.datas?.userGroups,
+    payload?.data?.userGroups,
+    payload?.userGroups
+  ];
+  const raw = candidates.find((item) => Array.isArray(item));
+  return raw ? raw.filter((item) => item && typeof item === "object" && !Array.isArray(item)) : [];
+}
+
+function preferredAcademicStudentRole(payload) {
+  const groups = academicUserGroups(payload);
+  if (groups.length < 2) return null;
+  const active = groups.find((group) => group.currentRole === true || String(group.currentRole).toLowerCase() === "true");
+  if (!active) return null;
+  const activeName = String(active.roleName || "").trim();
+  if (activeName === "学生") return null;
+  if (Array.isArray(active.appLists) && active.appLists.length > 0) return null;
+  const activeRoleId = String(active.roleId || "").trim();
+  const studentRole = groups.find((group) => (
+    String(group.roleName || "").trim() === "学生"
+    && String(group.roleId || "").trim()
+    && String(group.roleId || "").trim() !== activeRoleId
+    && !group.redirectUrl
+  ));
+  if (!studentRole) return null;
+  return {
+    fromRoleId: activeRoleId,
+    fromRoleName: activeName,
+    toRoleId: String(studentRole.roleId || "").trim(),
+    toRoleName: "学生"
+  };
+}
+
+function resetAcademicStudentRoleCheck() {
+  academicStudentRoleConfirmedAt = 0;
+}
+
+async function ensureAcademicStudentRole(currentUserPayload = null, options = {}) {
+  if (!currentUserPayload && !options.force && academicStudentRoleConfirmedAt
+    && (Date.now() - academicStudentRoleConfirmedAt < ACADEMIC_ROLE_CHECK_COOLDOWN_MS)) {
+    return { switched: false, ok: true, cached: true };
+  }
+  if (academicRoleSwitchPromise) return academicRoleSwitchPromise;
+  academicRoleSwitchPromise = (async () => {
+    try {
+      const payload = currentUserPayload || await getHome("currentUser.do");
+      const target = preferredAcademicStudentRole(payload);
+      if (!target) {
+        if (academicUserGroups(payload).length > 0) {
+          academicStudentRoleConfirmedAt = Date.now();
+          return { switched: false, ok: true };
+        }
+        return { switched: false, ok: false };
+      }
+      await postHome("changeAppRole.do", { appRole: target.toRoleId });
+      preferredKbRootByOrigin.clear();
+      preferredExamRootByOrigin.clear();
+      preferredScoreRootByOrigin.clear();
+      academicStudentRoleConfirmedAt = Date.now();
+      return { switched: true, ok: true, ...target };
+    } catch (error) {
+      return { switched: false, ok: false, error };
+    } finally {
+      academicRoleSwitchPromise = null;
+    }
+  })();
+  return academicRoleSwitchPromise;
+}
+
 async function loadTerms(options = {}) {
   state.personalCache.networkTermsAttempted = true;
-  const payload = await getHome("kb/xnxq.do");
-  let configPayload = null;
-  let currentUserPayload = null;
-  try {
-    configPayload = await getHome("student/config.do");
-  } catch {
-    // 学生配置不是必需数据；学期接口或日历规则足以选择当前学期。
-  }
-  try {
-    currentUserPayload = await getHome("currentUser.do");
-  } catch {
-    // 当前用户接口只用于读取学号，不影响其他成绩、考试和课表查询。
-  }
+  const [termsResult, configResult, userResult] = await Promise.allSettled([
+    getHome("kb/xnxq.do"),
+    getHome("student/config.do"),
+    getHome("currentUser.do")
+  ]);
+  if (termsResult.status !== "fulfilled") throw termsResult.reason;
+  const payload = termsResult.value;
+  const configPayload = configResult.status === "fulfilled" ? configResult.value : null;
+  const currentUserPayload = userResult.status === "fulfilled" ? userResult.value : null;
+  if (currentUserPayload) await ensureAcademicStudentRole(currentUserPayload, { force: true });
   const listDetectedCode = findExplicitTermCode(payload, rowsOf(payload).map(mapTerm).filter((term) => term.code));
   const currentPayload = listDetectedCode ? null : await loadOfficialCurrentTermPayload();
   const terms = rowsOf(payload).map(mapTerm).filter((term) => term.code);
@@ -2613,6 +5364,7 @@ async function loadTerms(options = {}) {
   state.terms = terms;
   const discoveredStudentId = findStudentId(currentUserPayload) || findStudentId(configPayload) || findStudentId(payload);
   if (discoveredStudentId && state.personalCache.studentId && discoveredStudentId !== state.personalCache.studentId) {
+    resetAcademicStudentRoleCheck();
     // Cookie 已切换账号时，不能把上一个账号的学期快照合并进新账号缓存。
     state.personalCache.available = false;
     state.personalCache.termSnapshots = {};
@@ -2650,6 +5402,7 @@ function termRowsFromPayload(payload) {
 async function loadAllTerms() {
   state.allTermsLoaded = true;
   state.allTermError = "";
+  await ensureAcademicStudentRole(null, { force: false });
   try {
     let listPayload;
     try {
@@ -3524,7 +6277,15 @@ function curriculumGroupIdentity(group = {}) {
 
 function curriculumProgressMap(groups = state.curriculum.groups) {
   const list = Array.isArray(groups) ? groups : [];
-  const categoryFallbackMap = curriculumCategoryFallbackRecords(list, state.curriculum.courses || []);
+  const curriculumCourses = state.curriculum.courses || [];
+  const allScores = state.data.allScores;
+  if (curriculumProgressMemo
+    && shallowArrayMatches(list, curriculumProgressMemo.groups)
+    && shallowArrayMatches(curriculumCourses, curriculumProgressMemo.courses)
+    && shallowArrayMatches(allScores, curriculumProgressMemo.allScores)) {
+    return curriculumProgressMemo.memo;
+  }
+  const categoryFallbackMap = curriculumCategoryFallbackRecords(list, curriculumCourses);
   const aliases = new Map();
   list.forEach((group) => {
     aliases.set(curriculumGroupIdentity(group), group);
@@ -3603,6 +6364,12 @@ function curriculumProgressMap(groups = state.curriculum.groups) {
     return progress;
   };
   list.forEach((group) => build(group));
+  curriculumProgressMemo = {
+    groups: list.slice(),
+    courses: Array.isArray(curriculumCourses) ? curriculumCourses.slice() : curriculumCourses,
+    allScores: Array.isArray(allScores) ? allScores.slice() : allScores,
+    memo
+  };
   return memo;
 }
 
@@ -4313,7 +7080,7 @@ function curriculumCourseDetailMarkup(detail) {
     ["课程性质", row.nature], ["考核方式", courseAssessmentLabel(row)], ["开课学期", curriculumSemesterLabel(row.semester, state.curriculum.selectedPlan || {})], ["修读要求", row.required], ["专业方向", row.direction], ["学时", row.hours], ["所属课组", row.groupName]
   ].filter(([, value]) => value);
   const rawText = row.raw && typeof row.raw === "object" ? JSON.stringify(row.raw, null, 2) : "";
-  return `<div class="modal-backdrop" role="presentation"><section class="detail-modal curriculum-course-modal" role="dialog" aria-modal="true" aria-label="培养计划课程详情"><div class="detail-modal-head"><div><p class="eyebrow">CURRICULUM COURSE</p><h3>${escapeHtml(row.name || "课程详情")}</h3><p class="muted">${escapeHtml(row.code || "")}</p></div><button class="button button-ghost detail-modal-close" type="button" data-action="close-curriculum-course">关闭</button></div>${detail?.loading ? loadingCard("正在读取课程详情…") : ""}${detail?.error ? `<div class="error-card"><h3>课程详情接口未返回</h3><p>${escapeHtml(detail.error)}</p><p class="muted">已显示培养方案接口返回的全部可识别字段。</p></div>` : ""}<div class="detail-grid curriculum-detail-grid">${fields.map(([label, value]) => `<div><span>${escapeHtml(label)}</span><strong>${escapeHtml(value)}</strong></div>`).join("") || `<div class="schedule-note">没有可识别的课程字段。</div>`}</div>${renderCurriculumTextbookSection(textbook)}${rawText ? `<details class="raw-details" open><summary>查看原系统全部字段</summary><pre>${escapeHtml(rawText)}</pre></details>` : ""}</section></div>`;
+  return `<div class="modal-backdrop" role="presentation"><section class="detail-modal curriculum-course-modal" role="dialog" aria-modal="true" aria-label="培养计划课程详情">${SHEET_HANDLE_MARKUP}<div class="detail-modal-head"><div><p class="eyebrow">CURRICULUM COURSE</p><h3>${escapeHtml(row.name || "课程详情")}</h3><p class="muted">${escapeHtml(row.code || "")}</p></div><button class="button button-ghost detail-modal-close" type="button" data-action="close-curriculum-course">关闭</button></div>${detail?.loading ? loadingCard("正在读取课程详情…") : ""}${detail?.error ? `<div class="error-card"><h3>课程详情接口未返回</h3><p>${escapeHtml(detail.error)}</p><p class="muted">已显示培养方案接口返回的全部可识别字段。</p></div>` : ""}<div class="detail-grid curriculum-detail-grid">${fields.map(([label, value]) => `<div><span>${escapeHtml(label)}</span><strong>${escapeHtml(value)}</strong></div>`).join("") || `<div class="schedule-note">没有可识别的课程字段。</div>`}</div>${renderCurriculumTextbookSection(textbook)}${rawText ? `<details class="raw-details" open><summary>查看原系统全部字段</summary><pre>${escapeHtml(rawText)}</pre></details>` : ""}</section></div>`;
 }
 
 function renderCurriculum() {
@@ -4335,7 +7102,7 @@ function renderCurriculum() {
   const refreshHint = hasSuspiciousPlan
     ? "当前读取到“智能车辆工程”等与本人专业不符的方案，通常说明教务系统培养方案页面尚未完全加载。请先等待原系统页面完全加载，再点击“刷新方案”。"
     : "如果刷新后出现“智能车辆工程”等明显不属于本人专业的培养方案，通常说明教务系统培养方案页面尚未完全加载；请先等待原系统培养方案页面完全加载，再点击“刷新方案”。";
-  const filterMarkup = `<div class="curriculum-tree-toolbar"><div class="toolbar curriculum-filter-toolbar"><input data-filter="curriculum" value="${escapeHtml(curriculum.filter)}" placeholder="搜索课程名、课程号、类别、性质或课组" /><label class="curriculum-mode-label">性质<select id="curriculumMode"><option value="all" ${curriculum.mode === "all" ? "selected" : ""}>全部课程</option><option value="required" ${curriculum.mode === "required" ? "selected" : ""}>必修</option><option value="elective" ${curriculum.mode === "elective" ? "selected" : ""}>选修</option></select></label><label class="curriculum-mode-label">学期<select id="curriculumSemesterSelect"><option value="all" ${curriculum.semester === "all" ? "selected" : ""}>全部学期</option>${semesterOptions}</select></label><label class="curriculum-pending-label"><input id="curriculumPendingOnly" type="checkbox" ${curriculum.pendingOnly ? "checked" : ""} />只看待完成</label><span class="curriculum-tree-filter-count">${escapeHtml(`${courseCount} 门课程${categorySelectedCount ? ` · ${categorySelectedCount} 门通识选修` : ""}`)}</span></div></div>`;
+  const filterMarkup = `<div class="curriculum-tree-toolbar"><div class="toolbar curriculum-filter-toolbar">${wrapSearchInputMarkup(`<input data-filter="curriculum" value="${escapeHtml(curriculum.filter)}" placeholder="搜索课程名、课程号、类别、性质或课组" />`, Boolean(String(curriculum.filter || "").trim()))}<label class="curriculum-mode-label">性质<select id="curriculumMode"><option value="all" ${curriculum.mode === "all" ? "selected" : ""}>全部课程</option><option value="required" ${curriculum.mode === "required" ? "selected" : ""}>必修</option><option value="elective" ${curriculum.mode === "elective" ? "selected" : ""}>选修</option></select></label><label class="curriculum-mode-label">学期<select id="curriculumSemesterSelect"><option value="all" ${curriculum.semester === "all" ? "selected" : ""}>全部学期</option>${semesterOptions}</select></label><label class="curriculum-pending-label"><input id="curriculumPendingOnly" type="checkbox" ${curriculum.pendingOnly ? "checked" : ""} />只看待完成</label><span class="curriculum-tree-filter-count">${escapeHtml(`${courseCount} 门课程${categorySelectedCount ? ` · ${categorySelectedCount} 门通识选修` : ""}`)}</span></div></div>`;
   const exportLabel = curriculum.exporting ? "正在生成…" : "导出 PDF";
   return `<div class="curriculum-page">${sectionHeading("培养计划", "", `<div class="button-row"><button class="button button-primary" type="button" data-action="export-curriculum-pdf" ${curriculum.exporting ? "disabled" : ""}>${exportLabel}</button></div>`)}<section class="curriculum-plan-control" aria-labelledby="curriculum-plan-title"><div class="curriculum-plan-control-head"><div><span class="curriculum-plan-kicker">当前培养方案</span><h3 id="curriculum-plan-title">${escapeHtml(plan.name || "未命名培养方案")}</h3></div><button class="button button-primary" type="button" data-action="refresh-curriculum">刷新方案</button></div><label class="curriculum-plan-select-label" for="curriculumPlanSelect">选择方案<select id="curriculumPlanSelect">${planOptions || `<option value="">未读取到方案</option>`}</select></label><p class="curriculum-plan-meta">${escapeHtml(planMeta)}</p><p class="curriculum-refresh-hint ${hasSuspiciousPlan ? "is-warning" : ""}" role="note"><strong>刷新提示</strong>${escapeHtml(refreshHint)}</p></section>${curriculumProgressOverviewMarkup(plan, progressMap)}${curriculumRequirementOverviewMarkup(groups, plan, { progressMap, controlsMarkup: filterMarkup })}${curriculum.error ? `<p class="schedule-note curriculum-inline-error">${escapeHtml(curriculum.error)}；下面仍展示已读取到的课程和课组字段。</p>` : ""}${curriculumCourseDetailMarkup(curriculum.courseDetail)}</div>`;
 }
@@ -4348,13 +7115,44 @@ function normalizeScoreStatus(raw) {
   return value;
 }
 
+function meaningfulDisplayValue(value) {
+  const text = String(value ?? "").trim();
+  if (!text || ["—", "-", "--", "null", "undefined"].includes(text.toLowerCase())) return "";
+  return text;
+}
+
+function estimateNeuCourseGpa(scoreValue, row = {}) {
+  const rawScore = meaningfulDisplayValue(scoreValue);
+  if (!rawScore) return "";
+  const rawText = Object.values(row?.raw || {}).map((v) => String(v ?? "")).join(" ");
+  const metaText = [row?.name, row?.category, row?.nature, row?.status, rawText].join(" ");
+  const isTwoLevel = /二级分制/.test(metaText) || ["合格", "不合格", "通过", "不通过"].includes(rawScore);
+  if (isTwoLevel) return "";
+  const num = numericValue(rawScore);
+  if (num !== null && num >= 0 && num <= 100) {
+    if (num < 60) return "0.0";
+    const gp = (num - 50) / 10;
+    return Number.isInteger(num) ? gp.toFixed(1) : String(Number(gp.toFixed(2)));
+  }
+  if (/^优/.test(rawScore)) return "4.5";
+  if (/^良/.test(rawScore)) return "3.5";
+  if (/^中/.test(rawScore)) return "2.5";
+  if (/^及格/.test(rawScore)) return "1.5";
+  if (/^不及格/.test(rawScore)) return "0.0";
+  return "";
+}
+
+function resolvedCourseGpaDisplay(row = {}) {
+  return meaningfulDisplayValue(row?.gpa) || estimateNeuCourseGpa(row?.score, row);
+}
+
 function mapScore(raw) {
   return {
     name: displayValue(valueOf(raw, ["KCM", "KCMC", "KCMC_DISPLAY", "KCM_DISPLAY", "courseName", "course", "COURSE_NAME", "COURSE_NAME_DISPLAY", "name"])),
     code: displayValue(valueOf(raw, ["KCH", "KCHM", "KCDM", "KCH_DISPLAY", "KCDM_DISPLAY", "courseNo", "courseCode", "COURSE_CODE", "COURSE_CODE_DISPLAY", "code"])),
     credit: displayValue(valueOf(raw, ["XF", "XKXF", "KCBKXF", "COURSE_CREDIT", "COURSE_CREDIT_DISPLAY", "credit", "credits", "CREDIT", "学分"])),
     score: displayValue(valueOf(raw, ["XSZCJ", "ZCJ", "score", "totalScore", "CJSZ"])),
-    gpa: displayValue(valueOf(raw, ["JD", "gpa", "gradePoint", "XFJD", "绩点"])),
+    gpa: displayValue(valueOf(raw, ["JD", "gpa", "gradePoint", "XFJD", "KCJD", "jd", "xfjd", "绩点"])),
     term: displayValue(valueOf(raw, ["XNXQDM_DISPLAY", "XNXQMC", "term", "HXXXQ", "earnedTerm", "XNXQDM"])),
     category: displayValue(valueOf(raw, ["KCLBDM_DISPLAY", "KCLBMC", "KCLB", "KCLB_DISPLAY", "courseType", "category"])),
     nature: displayValue(valueOf(raw, ["KCXZDM_DISPLAY", "KCXZMC", "KCXZDM", "KCXZ", "KCXZ_DISPLAY", "courseNature", "nature"])),
@@ -4365,6 +7163,88 @@ function mapScore(raw) {
     detailId: displayValue(valueOf(raw, ["WID", "wid", "scoreId", "id"]), ""),
     raw
   };
+}
+
+function scoreRowsMatch(a = {}, b = {}) {
+  const idA = curriculumComparableText(meaningfulDisplayValue(a.detailId));
+  const idB = curriculumComparableText(meaningfulDisplayValue(b.detailId));
+  if (idA && idB) return idA === idB;
+  const codeA = curriculumComparableText(meaningfulDisplayValue(a.code));
+  const codeB = curriculumComparableText(meaningfulDisplayValue(b.code));
+  const nameA = curriculumComparableText(meaningfulDisplayValue(a.name));
+  const nameB = curriculumComparableText(meaningfulDisplayValue(b.name));
+  if (codeA && codeB && codeA === codeB) {
+    return !nameA || !nameB || nameA === nameB;
+  }
+  return Boolean(nameA && nameB && nameA === nameB);
+}
+
+function enrichScoreRowFromCandidate(target, source) {
+  if (!target || !source || target === source) return;
+  for (const field of ["detailId", "code", "credit", "score", "gpa", "nature", "category", "generalCategory", "examType", "retake", "status", "term"]) {
+    if (!meaningfulDisplayValue(target[field])) {
+      const candidate = meaningfulDisplayValue(source[field]);
+      if (candidate) target[field] = candidate;
+    }
+  }
+}
+
+function reconcileTermScoreRows(termCode, fullScoreRows = [], homeScoreRows = [], allScoreRows = [], cachedScores = [], termCourses = [], scoreDetails = {}) {
+  const fullMapped = (Array.isArray(fullScoreRows) ? fullScoreRows : []).map((row) => (row?.raw ? { ...row } : mapScore(row)));
+  const homeMapped = (Array.isArray(homeScoreRows) ? homeScoreRows : []).map((row) => (row?.raw ? { ...row } : mapScore(row)));
+  const allMapped = (Array.isArray(allScoreRows) ? allScoreRows : []).map((row) => (row?.raw ? row : mapScore(row)));
+  const termName = typeof currentTermName === "function" ? currentTermName(termCode) : "";
+  const termKeys = new Set([termCode, termName].map((t) => curriculumComparableText(t)).filter(Boolean));
+  const allSameTerm = allMapped.filter((r) => termKeys.has(curriculumComparableText(r.term)));
+  const allOtherTerms = allMapped.filter((r) => !termKeys.has(curriculumComparableText(r.term)));
+  const cachedList = Array.isArray(cachedScores) ? cachedScores : [];
+  const courseList = Array.isArray(termCourses) ? termCourses : [];
+
+  const merged = [...fullMapped];
+  for (const homeRow of homeMapped) {
+    if (!merged.some((existing) => scoreRowsMatch(existing, homeRow))) {
+      merged.push(homeRow);
+    }
+  }
+
+  for (const row of merged) {
+    const homeMatch = homeMapped.find((cand) => scoreRowsMatch(row, cand));
+    const allMatchSame = allSameTerm.find((cand) => scoreRowsMatch(row, cand));
+    const allMatchOther = allOtherTerms.find((cand) => scoreRowsMatch(row, cand));
+    const cachedMatch = cachedList.find((cand) => scoreRowsMatch(row, cand));
+    const detailCached = row.detailId && scoreDetails?.[row.detailId] ? scoreDetails[row.detailId] : null;
+    const courseMatch = courseList.find((cand) => scoreRowsMatch(row, cand));
+
+    enrichScoreRowFromCandidate(row, homeMatch);
+    enrichScoreRowFromCandidate(row, allMatchSame);
+    enrichScoreRowFromCandidate(row, cachedMatch);
+    enrichScoreRowFromCandidate(row, allMatchOther);
+    if (detailCached && !meaningfulDisplayValue(row.gpa)) {
+      const detailGpa = meaningfulDisplayValue(detailCached.gpa);
+      if (detailGpa) row.gpa = detailGpa;
+    }
+    if (courseMatch) {
+      enrichScoreRowFromCandidate(row, {
+        code: courseMatch.code,
+        credit: courseMatch.credit,
+        nature: courseMatch.nature,
+        category: courseMatch.category
+      });
+    }
+    if (!meaningfulDisplayValue(row.term) && (termName || termCode)) {
+      row.term = termName || termCode;
+    }
+    if (!meaningfulDisplayValue(row.gpa)) {
+      const est = estimateNeuCourseGpa(row.score, row);
+      if (est) {
+        row.gpa = est;
+        row.gpaEstimated = true;
+      } else {
+        row.gpa = "—";
+      }
+    }
+  }
+  return merged;
 }
 
 function scoreRowDeduplicationKey(raw = {}, index = 0) {
@@ -4414,10 +7294,17 @@ function mergeScoreRows(rows = []) {
 }
 
 function curriculumComparableText(value) {
-  return String(value ?? "")
+  const raw = typeof value === "string" ? value : String(value ?? "");
+  if (!raw) return "";
+  const hit = curriculumComparableTextCache.get(raw);
+  if (hit !== undefined) return hit;
+  const result = raw
     .toLowerCase()
     .replace(/[（）()【】\[\]{}<>《》\s_\-—–·•:：,，.。/\\]/g, "")
     .trim();
+  if (curriculumComparableTextCache.size >= 4096) curriculumComparableTextCache.clear();
+  curriculumComparableTextCache.set(raw, result);
+  return result;
 }
 
 function curriculumCourseType(course = {}) {
@@ -4526,7 +7413,11 @@ function curriculumBestScore(scores = []) {
   return candidates.reduce((best, score) => (!best || curriculumCompareScores(score, best) > 0 ? score : best), null);
 }
 
-function curriculumScoreGroups(scores = []) {
+function getScoreGroupIndex(scores = []) {
+  if (Array.isArray(scores)) {
+    const cached = scoreGroupWeakCache.get(scores);
+    if (cached && shallowArrayMatches(scores, cached.snapshot)) return cached;
+  }
   const codedGroups = new Map();
   const nameOnlyGroups = new Map();
   const groups = [];
@@ -4550,17 +7441,66 @@ function curriculumScoreGroups(scores = []) {
 
   // 无课程号的成绩可以并入唯一同名课程号组；如果同名但存在多个不同课程号，
   // 继续保留名称组，避免错误地把两门同名课程合成一门。
-  for (const [name, nameGroup] of nameOnlyGroups) {
-    const matches = [...codedGroups.values()].filter((group, index, list) => (
-      group.names.has(name) && list.indexOf(group) === index
-    ));
-    if (matches.length !== 1) continue;
-    const target = matches[0];
-    target.scores.push(...nameGroup.scores);
-    const index = groups.indexOf(nameGroup);
-    if (index >= 0) groups.splice(index, 1);
+  const codedGroupsByName = new Map();
+  for (const group of new Set(codedGroups.values())) {
+    for (const name of group.names) {
+      let list = codedGroupsByName.get(name);
+      if (!list) { list = []; codedGroupsByName.set(name, list); }
+      list.push(group);
+    }
   }
-  return groups;
+  const removedGroups = new Set();
+  for (const [name, nameGroup] of nameOnlyGroups) {
+    const matches = codedGroupsByName.get(name);
+    if (!matches || matches.length !== 1) continue;
+    matches[0].scores.push(...nameGroup.scores);
+    removedGroups.add(nameGroup);
+  }
+  const finalGroups = removedGroups.size ? groups.filter((group) => !removedGroups.has(group)) : groups;
+
+  const byCode = new Map();
+  const byName = new Map();
+  const longNameMap = new Map();
+  for (let gi = 0; gi < finalGroups.length; gi += 1) {
+    const group = finalGroups[gi];
+    for (let si = 0; si < group.scores.length; si += 1) {
+      const score = group.scores[si];
+      const code = curriculumComparableText(score?.code);
+      if (code) {
+        let bucket = byCode.get(code);
+        if (!bucket) { bucket = new Set(); byCode.set(code, bucket); }
+        bucket.add(group);
+      }
+      const name = curriculumComparableText(score?.name);
+      if (name) {
+        let bucket = byName.get(name);
+        if (!bucket) { bucket = new Set(); byName.set(name, bucket); }
+        bucket.add(group);
+        if (name.length >= 4) {
+          let longBucket = longNameMap.get(name);
+          if (!longBucket) { longBucket = new Set(); longNameMap.set(name, longBucket); }
+          longBucket.add(group);
+        }
+      }
+    }
+  }
+  const longNames = [];
+  for (const [name, groupSet] of longNameMap) {
+    longNames.push({ name, groups: [...groupSet] });
+  }
+  const entry = {
+    snapshot: Array.isArray(scores) ? scores.slice() : [],
+    groups: finalGroups,
+    byCode,
+    byName,
+    longNames
+  };
+  if (Array.isArray(scores)) scoreGroupWeakCache.set(scores, entry);
+  return entry;
+}
+
+function curriculumScoreGroups(scores = []) {
+  return getScoreGroupIndex(scores).groups;
 }
 
 function curriculumScoreText(score = {}) {
@@ -4661,10 +7601,48 @@ function curriculumCategoryFallbackRecords(groups = [], concreteCourses = []) {
 
   // 如果培养方案本身列出了具体的通识选修课程，优先按课程号/课程名匹配，
   // 这里只接管原系统只返回“通识选修课/通识教育模块”学分要求、没有课程行的情况。
+  const courseByCode = new Map();
+  const courseByName = new Map();
+  const longCourseNames = [];
+  for (let i = 0; i < concreteCourses.length; i += 1) {
+    const course = concreteCourses[i];
+    const code = curriculumComparableText(course?.code);
+    if (code) {
+      let bucket = courseByCode.get(code);
+      if (!bucket) { bucket = []; courseByCode.set(code, bucket); }
+      bucket.push(course);
+    }
+    const name = curriculumComparableText(course?.name);
+    if (name) {
+      let bucket = courseByName.get(name);
+      if (!bucket) { bucket = []; courseByName.set(name, bucket); }
+      bucket.push(course);
+      if (name.length >= 4) longCourseNames.push({ name, course });
+    }
+  }
   const concreteMatches = new Set();
   scoreGroups.forEach((group) => {
-    if (concreteCourses.some((course) => curriculumCourseCompletion(course, group.scores).earned)) {
-      concreteMatches.add(group.key);
+    const candidateCourses = new Set();
+    for (let i = 0; i < group.scores.length; i += 1) {
+      const score = group.scores[i];
+      const sc = curriculumComparableText(score?.code);
+      if (sc && courseByCode.has(sc)) courseByCode.get(sc).forEach((c) => candidateCourses.add(c));
+      const sn = curriculumComparableText(score?.name);
+      if (sn) {
+        if (courseByName.has(sn)) courseByName.get(sn).forEach((c) => candidateCourses.add(c));
+        if (sn.length >= 4) {
+          for (let j = 0; j < longCourseNames.length; j += 1) {
+            const entry = longCourseNames[j];
+            if (sn.includes(entry.name) || entry.name.includes(sn)) candidateCourses.add(entry.course);
+          }
+        }
+      }
+    }
+    for (const course of candidateCourses) {
+      if (curriculumCourseCompletion(course, group.scores).earned) {
+        concreteMatches.add(group.key);
+        break;
+      }
     }
   });
 
@@ -4704,28 +7682,83 @@ function curriculumCategoryFallbackRecords(groups = [], concreteCourses = []) {
 }
 
 function curriculumCourseCompletion(course = {}, scores = state.data.allScores) {
-  const matches = curriculumScoreGroups(scores).map((group) => {
+  let courseCacheEntry = null;
+  if (Array.isArray(scores) && course && typeof course === "object") {
+    let scoreEntry = curriculumCompletionWeakCache.get(scores);
+    if (!scoreEntry || !shallowArrayMatches(scores, scoreEntry.snapshot)) {
+      scoreEntry = { snapshot: scores.slice(), courses: new WeakMap() };
+      curriculumCompletionWeakCache.set(scores, scoreEntry);
+    }
+    courseCacheEntry = scoreEntry.courses;
+    const cached = courseCacheEntry.get(course);
+    if (cached
+      && cached.code === course.code
+      && cached.name === course.name
+      && cached.required === course.required
+      && cached.nature === course.nature
+      && cached.category === course.category
+      && cached.groupName === course.groupName) {
+      return cached.result;
+    }
+  }
+  const index = getScoreGroupIndex(scores);
+  const courseCode = curriculumComparableText(course?.code);
+  const courseName = curriculumComparableText(course?.name);
+  const candidateGroups = new Set();
+  if (courseCode && index.byCode.has(courseCode)) {
+    index.byCode.get(courseCode).forEach((group) => candidateGroups.add(group));
+  }
+  if (courseName) {
+    if (index.byName.has(courseName)) {
+      index.byName.get(courseName).forEach((group) => candidateGroups.add(group));
+    }
+    if (courseName.length >= 4) {
+      for (let i = 0; i < index.longNames.length; i += 1) {
+        const entry = index.longNames[i];
+        if (courseName.includes(entry.name) || entry.name.includes(courseName)) {
+          for (let j = 0; j < entry.groups.length; j += 1) candidateGroups.add(entry.groups[j]);
+        }
+      }
+    }
+  }
+  const rank = (value) => value === "课程号" ? 3 : value === "课程名" ? 2 : 1;
+  const matches = [];
+  for (const group of candidateGroups) {
     const matchedScores = group.scores.filter((score) => curriculumScoreMatchType(course, score));
-    if (!matchedScores.length) return null;
+    if (!matchedScores.length) continue;
     const bestScore = curriculumBestScore(matchedScores);
-    const matchType = matchedScores
-      .map((score) => curriculumScoreMatchType(course, score))
-      .sort((left, right) => {
-        const rank = (value) => value === "课程号" ? 3 : value === "课程名" ? 2 : 1;
-        return rank(right) - rank(left);
-      })[0] || "";
-    return { earned: matchedScores.some((score) => curriculumScorePassedForCredit(score)), score: bestScore, matchType };
-  }).filter(Boolean);
-  matches.sort((left, right) => {
-    const rank = (value) => value === "课程号" ? 3 : value === "课程名" ? 2 : 1;
-    return rank(right.matchType) - rank(left.matchType) || curriculumCompareScores(right.score, left.score);
-  });
+    let bestRank = 0;
+    let matchType = "";
+    for (let i = 0; i < matchedScores.length; i += 1) {
+      const mt = curriculumScoreMatchType(course, matchedScores[i]);
+      const r = rank(mt);
+      if (r > bestRank) { bestRank = r; matchType = mt; }
+    }
+    matches.push({
+      earned: matchedScores.some((score) => curriculumScorePassedForCredit(score)),
+      score: bestScore,
+      matchType
+    });
+  }
+  matches.sort((left, right) => rank(right.matchType) - rank(left.matchType) || curriculumCompareScores(right.score, left.score));
   const match = matches[0] || null;
-  return {
+  const result = {
     earned: Boolean(match?.earned),
     score: match?.score || null,
     matchType: match?.matchType || ""
   };
+  if (courseCacheEntry) {
+    courseCacheEntry.set(course, {
+      code: course.code,
+      name: course.name,
+      required: course.required,
+      nature: course.nature,
+      category: course.category,
+      groupName: course.groupName,
+      result
+    });
+  }
+  return result;
 }
 
 function curriculumCreditNumber(value) {
@@ -4756,7 +7789,43 @@ function formatCurriculumCredit(value) {
   return String(Number(number.toFixed(2)));
 }
 
-function mapExam(raw) {
+function mapExam(raw, { unarranged = false } = {}) {
+  const name = displayValue(valueOf(raw, ["courseName", "KCM", "KCMC", "course", "name"]));
+  const code = displayValue(valueOf(raw, ["courseNo", "KCH", "KCHM", "courseCode", "code"]));
+  const teacher = displayValue(valueOf(raw, ["teachers", "teacherName", "teacher", "SKJS"]), "");
+  const type = displayValue(valueOf(raw, ["examTypeName", "examType", "KSLXDM_DISPLAY", "KSLXMC", "KSLX", "type"]));
+  const examId = displayValue(valueOf(raw, ["taskId", "KSRWID", "WID", "wid", "examId"]), "");
+  const teachingClassId = displayValue(valueOf(raw, ["teachingClassId", "teachClassId", "JXBID", "KXH"]), "");
+  const rawStatus = displayValue(valueOf(raw, ["examStatus", "KSZT", "status"]), "");
+  const isUnarranged = Boolean(unarranged || raw?.unarranged || raw?.__unarranged);
+  if (isUnarranged) {
+    return {
+      name,
+      code,
+      date: "未排考",
+      dateKey: "",
+      dateDay: "",
+      dateMonth: "",
+      weekday: "",
+      start: "",
+      end: "",
+      time: "时间待发布",
+      session: "",
+      examSlot: "",
+      place: "考场待发布",
+      seat: "",
+      teacher,
+      type,
+      status: "未排考",
+      statusCode: rawStatus,
+      countdown: "等待排考",
+      sortKey: 0,
+      unarranged: true,
+      examId,
+      teachingClassId,
+      raw
+    };
+  }
   const description = displayValue(valueOf(raw, ["examTimeDescription", "examTimeDesc", "KSSJMS", "timeDescription"]), "");
   const descriptionInfo = parseExamTimeDescription(description);
   const dateInfo = parseExamDate(valueOf(raw, ["examDate", "KSRQ", "examTime", "date"])) || descriptionInfo.date;
@@ -4764,12 +7833,11 @@ function mapExam(raw) {
   const end = normalizeExamTime(valueOf(raw, ["endTime", "JSSJ", "finishTime", "end"])) || descriptionInfo.end;
   const weekday = descriptionInfo.weekday || weekdayForExamDate(dateInfo);
   const session = descriptionInfo.session;
-  const rawStatus = displayValue(valueOf(raw, ["examStatus", "KSZT", "status"]), "");
   const status = examStatusLabel(raw, dateInfo?.dateKey || "");
   const sortTime = start ? Number(start.slice(0, 2)) * 60 + Number(start.slice(3, 5)) : 0;
   return {
-    name: displayValue(valueOf(raw, ["courseName", "KCM", "KCMC", "course", "name"])),
-    code: displayValue(valueOf(raw, ["courseNo", "KCH", "KCHM", "courseCode", "code"])),
+    name,
+    code,
     date: formatExamDate(dateInfo, weekday),
     dateKey: dateInfo?.dateKey || "",
     dateDay: dateInfo?.day || "",
@@ -4779,19 +7847,117 @@ function mapExam(raw) {
     end: end || "",
     time: start && end ? `${start}–${end}` : description || "时间待发布",
     session,
+    examSlot: session,
     place: displayValue(valueOf(raw, ["examPlace", "KCDMC", "JASMC", "place", "room", "location", "classDateAndPlace"])),
-    seat: displayValue(valueOf(raw, ["examSeatNo", "seatNo", "seatNumber", "seat"]), ""),
-    teacher: displayValue(valueOf(raw, ["teachers", "teacherName", "teacher", "SKJS"]), ""),
-    type: displayValue(valueOf(raw, ["examTypeName", "examType", "KSLXDM_DISPLAY", "KSLXMC", "KSLX", "type"])),
+    seat: displayValue(valueOf(raw, ["examSeatNo", "ZWH", "seatNo", "seatNumber", "seat"]), ""),
+    teacher,
+    type,
     status,
     statusCode: rawStatus,
     countdown: examCountdown({ dateKey: dateInfo?.dateKey || "" }),
     sortKey: dateInfo ? dateInfo.timestamp + sortTime * 60000 : 0,
+    unarranged: false,
+    examId,
+    teachingClassId,
     raw
   };
 }
 
+function extractExamArrangementPayload(payload, depth = 0) {
+  if (depth > 5 || !payload || typeof payload !== "object" || Array.isArray(payload)) {
+    return { arranged: [], notArranged: [] };
+  }
+  if (Array.isArray(payload.arranged) || Array.isArray(payload.notArranged)) {
+    return {
+      arranged: Array.isArray(payload.arranged) ? payload.arranged : [],
+      notArranged: Array.isArray(payload.notArranged) ? payload.notArranged : []
+    };
+  }
+  for (const key of ["queryMyExamArrangeMent", "datas", "data", "result"]) {
+    if (payload[key] && typeof payload[key] === "object") {
+      const found = extractExamArrangementPayload(payload[key], depth + 1);
+      if (found.arranged.length || found.notArranged.length) return found;
+    }
+  }
+  for (const child of Object.values(payload)) {
+    if (child && typeof child === "object" && !Array.isArray(child)) {
+      const found = extractExamArrangementPayload(child, depth + 1);
+      if (found.arranged.length || found.notArranged.length) return found;
+    }
+  }
+  return { arranged: [], notArranged: [] };
+}
+
+function examMergeIdentity(row) {
+  const examId = comparableCourseIdentity(row?.examId);
+  if (examId) return `id:${examId}`;
+  return [row?.code, row?.name, row?.type].map(comparableCourseIdentity).filter(Boolean).join("|");
+}
+
+function examCourseIdentityKey(row) {
+  return [row?.code, row?.name, row?.type].map(comparableCourseIdentity).filter(Boolean).join("|");
+}
+
+function examRecordsMatch(left, right) {
+  const leftExamId = comparableCourseIdentity(left?.examId);
+  const rightExamId = comparableCourseIdentity(right?.examId);
+  if (leftExamId && rightExamId) return leftExamId === rightExamId;
+  const leftCourse = examCourseIdentityKey(left);
+  const rightCourse = examCourseIdentityKey(right);
+  if (!leftCourse || !rightCourse || leftCourse !== rightCourse) return false;
+  if (left?.dateKey && right?.dateKey) return left.dateKey === right.dateKey;
+  return true;
+}
+
+function mergeExamFields(target, source) {
+  const hasRealValue = (value) => hasDisplayValue(value) && !/^(?:日期待发布|时间待发布|地点待发布|考场待发布)$/.test(String(value).trim());
+  [
+    "name", "code", "date", "dateKey", "dateDay", "dateMonth", "weekday",
+    "start", "end", "time", "session", "examSlot", "place", "seat",
+    "teacher", "type", "status", "countdown", "examId", "teachingClassId"
+  ].forEach((key) => {
+    if (!hasRealValue(target[key]) && hasRealValue(source[key])) target[key] = source[key];
+  });
+  if (!target.sortKey && source.sortKey) target.sortKey = source.sortKey;
+  if (!target.examSlot && target.session) target.examSlot = target.session;
+  if (!target.session && target.examSlot) target.session = target.examSlot;
+}
+
+function mergeExamSources(homeRows, arrangementPayload, cachedExams = null, arrangementSucceeded = false) {
+  const extracted = extractExamArrangementPayload(arrangementPayload);
+  const scheduled = [];
+  [
+    ...(Array.isArray(homeRows) ? homeRows : []).map((row) => mapExam(row, { unarranged: false })),
+    ...extracted.arranged.map((row) => mapExam(row, { unarranged: false }))
+  ].forEach((row) => {
+    const existing = scheduled.find((candidate) => examRecordsMatch(candidate, row));
+    if (existing) {
+      mergeExamFields(existing, row);
+      return;
+    }
+    scheduled.push({ ...row });
+  });
+
+  const rawUnarranged = extracted.notArranged.map((row) => mapExam(row, { unarranged: true }));
+  const fallbackUnarranged = !arrangementSucceeded && Array.isArray(cachedExams)
+    ? normalizeCachedExamRows(cachedExams).filter((row) => row && row.unarranged)
+    : [];
+  const unarranged = [];
+  [...rawUnarranged, ...fallbackUnarranged].forEach((row) => {
+    if (scheduled.some((scheduledRow) => examRecordsMatch(scheduledRow, row))) return;
+    if (unarranged.some((candidate) => examRecordsMatch(candidate, row))) return;
+    unarranged.push({ ...row, unarranged: true });
+  });
+
+  return [...scheduled, ...unarranged];
+}
+
 function parseCourseText(value) {
+  const raw = typeof value === "string" ? value : String(value ?? "");
+  if (raw) {
+    const hit = parseCourseTextCache.get(raw);
+    if (hit !== undefined) return hit;
+  }
   const text = displayValue(value, "");
   if (!text) return { weeks: "", weekday: "", section: "", time: "", location: "", campus: "", teacher: "" };
   const normalized = text.replace(/[０-９]/g, (char) => String.fromCharCode(char.charCodeAt(0) - 0xfee0));
@@ -4809,7 +7975,12 @@ function parseCourseText(value) {
   const teacherMatch = normalized.match(/周\s*([^\n；;|]*?)\s+(?=(?:[^\s,，;；|]+校区|线上|网络平台))/);
   const teacher = teacherMatch?.[1]?.trim() || "";
   const locationParts = splitCampusLocationText(locationPart);
-  return { weeks, weekday, section, time: [weeks, weekday ? `星期${weekday}` : "", section].filter(Boolean).join(" "), location: locationParts.location, campus: locationParts.campus, teacher };
+  const result = Object.freeze({ weeks, weekday, section, time: [weeks, weekday ? `星期${weekday}` : "", section].filter(Boolean).join(" "), location: locationParts.location, campus: locationParts.campus, teacher });
+  if (raw && typeof value !== "object") {
+    if (parseCourseTextCache.size >= 2048) parseCourseTextCache.clear();
+    parseCourseTextCache.set(raw, result);
+  }
+  return result;
 }
 
 function formatWeeksValue(value) {
@@ -4866,15 +8037,22 @@ function hasDisplayValue(value) {
 }
 
 function cleanTeacherText(value) {
-  const text = String(value ?? "").replace(/\[[^\]]*\]/g, "").trim();
-  if (!text || /^[-—]$/.test(text)) return "";
+  const raw = typeof value === "string" ? value : String(value ?? "");
+  if (!raw) return "";
+  const hit = cleanTeacherTextCache.get(raw);
+  if (hit !== undefined) return hit;
+  const text = raw.replace(/\[[^\]]*\]/g, "").trim();
+  let result = text;
+  if (!text || /^[-—]$/.test(text)) result = "";
   // 实验课网格在没有教师时会把“实验班 / 节次”写在教师占位字段：[]/ 1 3-4。
   // 这不是教师姓名，不能让它出现在课表卡片和课程详情里。
-  if (/\d+\s*周[^\n；;|]*\/\s*\d+/.test(text)) return "";
-  if (/\/\s*\d+\s+\d+(?:\s*[-~至]\s*\d+)?(?:\s*[·.]\s*)?$/.test(text)) return "";
-  if (/^\s*\/\s*\d+(?:\s+\d+(?:\s*[-~至]\s*\d+)?)?\s*$/.test(text)) return "";
-  if (/^\s*\d+(?:\s+\d+(?:\s*[-~至]\s*\d+)?)?\s*$/.test(text)) return "";
-  return text;
+  else if (/\d+\s*周[^\n；;|]*\/\s*\d+/.test(text)) result = "";
+  else if (/\/\s*\d+\s+\d+(?:\s*[-~至]\s*\d+)?(?:\s*[·.]\s*)?$/.test(text)) result = "";
+  else if (/^\s*\/\s*\d+(?:\s+\d+(?:\s*[-~至]\s*\d+)?)?\s*$/.test(text)) result = "";
+  else if (/^\s*\d+(?:\s+\d+(?:\s*[-~至]\s*\d+)?)?\s*$/.test(text)) result = "";
+  if (cleanTeacherTextCache.size >= 2048) cleanTeacherTextCache.clear();
+  cleanTeacherTextCache.set(raw, result);
+  return result;
 }
 
 function rawTextValue(raw, keys) {
@@ -4938,10 +8116,22 @@ function campusTextFromValues(...values) {
 }
 
 function splitCampusLocationText(value) {
+  const raw = typeof value === "string" ? value : "";
+  if (raw) {
+    const hit = splitCampusLocationCache.get(raw);
+    if (hit !== undefined) return hit;
+  }
   const text = displayValue(value, "").replace(/\s+/g, " ").trim();
   if (!text) return { campus: "", location: "" };
   const campus = campusTextFromValues(text);
-  if (!campus) return { campus: "", location: text };
+  if (!campus) {
+    const res = Object.freeze({ campus: "", location: text });
+    if (typeof value === "string") {
+      if (splitCampusLocationCache.size >= 2048) splitCampusLocationCache.clear();
+      splitCampusLocationCache.set(raw, res);
+    }
+    return res;
+  }
   const escapeRegExp = (item) => String(item).replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
   const aliases = campus.split("、").flatMap((label) => [label, label.replace(/校区$/, "")]);
   const campusPattern = new RegExp(aliases.sort((left, right) => right.length - left.length).map(escapeRegExp).join("|"), "g");
@@ -4950,7 +8140,12 @@ function splitCampusLocationText(value) {
     .replace(/[\/|,，、;；]+/g, " ")
     .replace(/\s+/g, " ")
     .trim();
-  return { campus, location };
+  const res = Object.freeze({ campus, location });
+  if (typeof value === "string") {
+    if (splitCampusLocationCache.size >= 2048) splitCampusLocationCache.clear();
+    splitCampusLocationCache.set(raw, res);
+  }
+  return res;
 }
 
 function isCompoundScheduleSource(value) {
@@ -5092,14 +8287,31 @@ function courseIncludedEntries(course) {
   }];
 }
 
+const courseFieldAvailabilityWeakCache = new WeakMap();
 function courseFieldAvailability(rows, scope = "personal") {
+  if (Array.isArray(rows)) {
+    const cached = courseFieldAvailabilityWeakCache.get(rows);
+    if (cached && cached.scope === scope && shallowArrayMatches(rows, cached.snapshot)) {
+      return cached.value;
+    }
+  }
   const courses = normalizedScheduleCourses(rows);
   const allScheduleScope = String(scope).startsWith("all");
-  return {
-    assessment: courses.some((course) => Boolean(courseAssessmentValue(course))),
-    requirement: courses.some((course) => Boolean(courseRequirementValue(course))),
-    category: allScheduleScope && courses.some((course) => Boolean(courseCategoryValue(course)))
-  };
+  let assessment = false;
+  let requirement = false;
+  let category = false;
+  for (let i = 0; i < courses.length; i += 1) {
+    const course = courses[i];
+    if (!assessment && courseAssessmentValue(course)) assessment = true;
+    if (!requirement && courseRequirementValue(course)) requirement = true;
+    if (allScheduleScope && !category && courseCategoryValue(course)) category = true;
+    if (assessment && requirement && (!allScheduleScope || category)) break;
+  }
+  const value = { assessment, requirement, category };
+  if (Array.isArray(rows)) {
+    courseFieldAvailabilityWeakCache.set(rows, { scope, snapshot: rows.slice(), value });
+  }
+  return value;
 }
 
 function curriculumLinkedAssessment(raw) {
@@ -5564,7 +8776,7 @@ function mapCourse(raw) {
   const time = displayValue(rawTime, [weeks, weekday, section].filter(Boolean).join(" ") || parsed.time || "");
   const fullDetail = displayValue(detail, [weeks, weekday, section, campus, location].filter(Boolean).join(" "));
   const rawName = displayValue(valueOf(raw, ["courseName", "KCM", "KCMC", "course", "name"]), "");
-  const rawCode = displayValue(valueOf(raw, ["teachClassId", "courseSerialNo", "teachClassCode", "classCode", "courseNo", "KCH", "KCHM", "courseCode", "code"]), "");
+  const rawCode = displayValue(valueOf(raw, ["teachClassId", "courseSerialNo", "courseSerialNum", "teachClassCode", "classCode", "courseNo", "KCH", "KCHM", "courseCode", "code"]), "");
   const gridTeacher = rawWeeksText.includes("/")
     ? rawWeeksText.split("/").slice(1).join("/").replace(/\[主讲\]/g, "").trim()
     : "";
@@ -5572,11 +8784,11 @@ function mapCourse(raw) {
   const cleanName = embeddedCode && !rawCode ? rawName.replace(new RegExp(`\\s*${embeddedCode}\\s*$`), "").trim() : rawName;
   const explicitTeacher = cleanTeacherText(valueOf(raw, ["teacherName", "SKJS", "teacher", "teacherNames"], ""));
   const inferredTeacher = cleanTeacherText(gridTeacher || parsed.teacher || "");
-  const rawCatalogCode = valueOf(raw, ["courseCode", "courseCatalogCode", "KCH", "KCHM", "KCDM"], "");
+  const rawCatalogCode = valueOf(raw, ["courseCode", "courseCatalogCode", "courseNo", "KCH", "KCHM", "KCDM"], "");
   const includedCourses = rawIncludedCourseDetails(raw);
   return {
     courseRecordVersion: 1,
-    teachingClassId: displayValue(valueOf(raw, ["teachClassId", "JXBID", "teachingClassId", "teachClassCode", "classCode"]), ""),
+    teachingClassId: displayValue(valueOf(raw, ["teachClassId", "JXBID", "teachingClassId", "courseSerialNo", "courseSerialNum", "teachClassCode", "classCode"]), ""),
     name: displayValue(cleanName),
     code: displayValue(embeddedCode),
     catalogCode: displayValue(rawCatalogCode, ""),
@@ -5731,6 +8943,20 @@ function parseScheduleSegment(segment, baseCourse) {
 
 function expandMappedCourse(course) {
   if (course.occurrenceRecord || course.arrangementsComplete) return [course];
+  if (course && typeof course === "object") {
+    const cached = expandMappedCourseWeakCache.get(course);
+    if (cached
+      && cached.raw === course.raw
+      && cached.detail === course.detail
+      && cached.weeks === course.weeks
+      && cached.weekday === course.weekday
+      && cached.section === course.section
+      && cached.teacher === course.teacher
+      && cached.location === course.location
+      && cached.campus === course.campus) {
+      return cached.value;
+    }
+  }
   const candidates = scheduleDetailCandidates(course.raw || course);
   // 不再只取“段数最多”的一个字段。个人课表常把安排分散在 YPSJDD、
   // cellDetail 数组和旧版 titleDetail 中；候选字段必须全部参与，再按完整
@@ -5743,33 +8969,52 @@ function expandMappedCourse(course) {
     .forEach((segment) => {
       if (!segments.includes(segment)) segments.push(segment);
     });
-  if (!segments.length) return [course];
-
-  const expanded = segments
-    .map((segment) => {
-      const parsed = parseScheduleSegment(segment, course);
-      if (!parsed) return null;
-      return {
-        ...course,
-        weeks: parsed.weeks || course.weeks,
-        weekday: parsed.weekday || course.weekday,
-        section: parsed.section || course.section,
-        teacher: parsed.teacher || course.teacher,
-        location: parsed.location || course.location,
-        campus: parsed.campus || course.campus,
-        time: [parsed.weeks, parsed.weekday, parsed.section, extractClockText(course.time)].filter(Boolean).join(" "),
-        detail: segment,
-        scheduleSegment: segment
-      };
-    })
-    .filter(Boolean);
-  if (!expanded.length) return [course];
-
-  const unique = [];
-  expanded.forEach((item) => {
-    if (!unique.some((existing) => sameCourse(existing, item))) unique.push(item);
-  });
-  return unique.length ? unique : [course];
+  let result;
+  if (!segments.length) {
+    result = [course];
+  } else {
+    const expanded = segments
+      .map((segment) => {
+        const parsed = parseScheduleSegment(segment, course);
+        if (!parsed) return null;
+        return {
+          ...course,
+          weeks: parsed.weeks || course.weeks,
+          weekday: parsed.weekday || course.weekday,
+          section: parsed.section || course.section,
+          teacher: parsed.teacher || course.teacher,
+          location: parsed.location || course.location,
+          campus: parsed.campus || course.campus,
+          time: [parsed.weeks, parsed.weekday, parsed.section, extractClockText(course.time)].filter(Boolean).join(" "),
+          detail: segment,
+          scheduleSegment: segment
+        };
+      })
+      .filter(Boolean);
+    if (!expanded.length) {
+      result = [course];
+    } else {
+      const unique = [];
+      expanded.forEach((item) => {
+        if (!unique.some((existing) => sameCourse(existing, item))) unique.push(item);
+      });
+      result = unique.length ? unique : [course];
+    }
+  }
+  if (course && typeof course === "object") {
+    expandMappedCourseWeakCache.set(course, {
+      raw: course.raw,
+      detail: course.detail,
+      weeks: course.weeks,
+      weekday: course.weekday,
+      section: course.section,
+      teacher: course.teacher,
+      location: course.location,
+      campus: course.campus,
+      value: result
+    });
+  }
+  return result;
 }
 
 function expandCourseRows(rows) {
@@ -5889,7 +9134,7 @@ function mapScoreDetail(payload, row) {
   }
   return {
     score: displayValue(valueOf(source, ["score", "XSZCJ", "ZCJ"]), row?.score || "—"),
-    gpa: displayValue(valueOf(source, ["gradePoint", "JD", "gpa"]), row?.gpa || "—"),
+    gpa: displayValue(valueOf(source, ["gradePoint", "JD", "gpa"]), resolvedCourseGpaDisplay(row) || "—"),
     passed: source.pass === true || isTruthyFlag(source.pass) || /通过|合格|及格/i.test(displayValue(valueOf(source, ["pass", "SFJG_DISPLAY"]), "")),
     items: items.map((item) => ({
       name: displayValue(valueOf(item, ["name", "itemName", "title", "label"]), "分项成绩"),
@@ -5900,27 +9145,44 @@ function mapScoreDetail(payload, row) {
 }
 
 async function loadFullScores(termCode) {
-  const querySetting = JSON.stringify([{
-    name: "XNXQDM",
-    value: termCode,
-    builder: "m_value_equal",
-    linkOpt: "AND"
-  }]);
-  const body = {
-    action: "cxwdcj",
-    querySetting,
-    pageIndex: "1",
-    pageSize: "1000"
-  };
-  let payload;
-  try {
-    // 原系统成绩表实际请求的是 cxwdcj.do；wdcj.do 只是页面模型地址，直接请求会 404。
-    payload = await postScore("modules/wdcj/cxwdcj.do", body);
-  } catch {
-    payload = await postScoreContext("modules/wdcj/cxwdcj.do", body);
-  }
-  const rows = rowsOf(payload);
-  return rows.length ? rows : null;
+  const flightKey = `${PORTAL_URL}:${termCode}`;
+  if (inFlightFullScores.has(flightKey)) return inFlightFullScores.get(flightKey);
+  const promise = (async () => {
+    const querySetting = JSON.stringify([{
+      name: "XNXQDM",
+      value: termCode,
+      builder: "m_value_equal",
+      linkOpt: "AND"
+    }]);
+    const body = {
+      action: "cxwdcj",
+      querySetting,
+      pageIndex: "1",
+      pageSize: "1000"
+    };
+    const roots = orderedCandidateRoots(["api", "context"], preferredScoreRootByOrigin);
+    let payload;
+    let lastError = null;
+    for (const root of roots) {
+      try {
+        // 原系统成绩表实际请求的是 cxwdcj.do；wdcj.do 只是页面模型地址，直接请求会 404。
+        payload = root === "api"
+          ? await postScore("modules/wdcj/cxwdcj.do", body)
+          : await postScoreContext("modules/wdcj/cxwdcj.do", body);
+        preferredScoreRootByOrigin.set(PORTAL_URL, root);
+        break;
+      } catch (error) {
+        lastError = error;
+      }
+    }
+    if (!payload && lastError) throw lastError;
+    const rows = rowsOf(payload);
+    return rows.length ? rows : null;
+  })().finally(() => {
+    inFlightFullScores.delete(flightKey);
+  });
+  inFlightFullScores.set(flightKey, promise);
+  return promise;
 }
 
 async function loadAllScoreRows(termCodes) {
@@ -5964,11 +9226,21 @@ async function loadScoreDetail(wid) {
   }
 }
 
+function findArrangedScheduleList(payload) {
+  const candidates = [
+    payload?.datas?.arrangedList,
+    payload?.datas?.getMyScheduleDetail?.arrangedList,
+    payload?.data?.arrangedList,
+    payload?.arrangedList
+  ];
+  return candidates.find((candidate) => Array.isArray(candidate)) || null;
+}
+
 function extractCourseRows(payload) {
   const candidates = [];
   const seen = new Set();
   const identityKeys = ["courseName", "KCM", "KCMC", "course", "name", "courseNo", "KCH", "KCHM", "courseCode", "code"];
-  const scheduleKeys = ["SKZC", "ZC", "SKXQ", "SKXQMC", "XQJ", "JC", "JCDM", "JCS", "SKJS", "JASMC", "SKDD", "YPSJDD", "KCSJDD", "classDateAndPlace", "weekday", "section", "dayIndex", "rowIndex"];
+  const scheduleKeys = ["SKZC", "ZC", "SKXQ", "SKXQMC", "XQJ", "JC", "JCDM", "JCS", "SKJS", "JASMC", "SKDD", "YPSJDD", "KCSJDD", "classDateAndPlace", "weekday", "section", "dayIndex", "rowIndex", "dayOfWeek", "beginSection", "endSection", "beginTime", "endTime", "placeName", "weeksAndTeachers", "titleDetail", "cellDetail"];
   const scoreRows = (rows) => rows.reduce((total, row) => total + identityKeys.reduce((score, key) => score + (hasDisplayValue(row[key]) ? 1 : 0), 0) + scheduleKeys.reduce((score, key) => score + (hasDisplayValue(row[key]) ? 1.5 : 0), 0), 0) / Math.max(rows.length, 1);
   const visit = (value, depth = 0) => {
     if (depth > 6 || value === null || value === undefined) return;
@@ -6098,9 +9370,16 @@ function hasGridScheduleData(row) {
 }
 
 function comparableCourseIdentity(value) {
-  return String(value ?? "")
+  const raw = typeof value === "string" ? value : String(value ?? "");
+  if (!raw) return "";
+  const hit = comparableCourseIdentityCache.get(raw);
+  if (hit !== undefined) return hit;
+  const result = raw
     .replace(/[\s,，、;；|/]+/g, "")
     .toLowerCase();
+  if (comparableCourseIdentityCache.size >= 4096) comparableCourseIdentityCache.clear();
+  comparableCourseIdentityCache.set(raw, result);
+  return result;
 }
 
 function courseIdentityMatches(left, right) {
@@ -6119,12 +9398,40 @@ function courseIdentityMatches(left, right) {
 function courseScheduleSignature(course) {
   const day = courseDayIndex(course);
   const range = courseSectionRange(course);
-  const weeks = [...courseWeekNumbers(course)].sort((left, right) => left - right).join(",");
   return {
     day: day >= 0 ? String(day) : "",
     section: range ? `${range.start}-${range.end}` : "",
-    weeks
+    weeks: sortedCourseWeeksKey(course)
   };
+}
+
+function comparableTeacherTokens(value) {
+  const raw = typeof value === "string" ? value : String(value ?? "");
+  if (!raw) return [];
+  const hit = comparableTeacherTokensCache.get(raw);
+  if (hit !== undefined) return hit;
+  let cleaned = cleanTeacherText(raw).replace(/[（(][^）)]*[）)]/g, " ").trim();
+  if (cleaned.length >= 3) cleaned = cleaned.replace(/\s*等$/, "").trim();
+  const result = !cleaned
+    ? Object.freeze([])
+    : Object.freeze([...new Set(cleaned
+      .split(/[\s,，、;；|/]+/)
+      .map((token) => comparableCourseIdentity(token))
+      .filter(Boolean))].sort());
+  if (comparableTeacherTokensCache.size >= 2048) comparableTeacherTokensCache.clear();
+  comparableTeacherTokensCache.set(raw, result);
+  return result;
+}
+
+function courseTeachersConflict(leftTeacher, rightTeacher) {
+  const leftTokens = comparableTeacherTokens(leftTeacher);
+  const rightTokens = comparableTeacherTokens(rightTeacher);
+  if (!leftTokens.length || !rightTokens.length) return false;
+  const rightSet = new Set(rightTokens);
+  if (leftTokens.some((token) => rightSet.has(token))) return false;
+  const leftJoined = leftTokens.join("");
+  const rightJoined = rightTokens.join("");
+  return !leftJoined.includes(rightJoined) && !rightJoined.includes(leftJoined);
 }
 
 function hasCourseScheduleConflict(left, right) {
@@ -6142,7 +9449,7 @@ function hasCourseScheduleConflict(left, right) {
     // 只要一方完整包含另一方，仍视为同一排课的补充字段。
     return !leftValue.includes(rightValue) && !rightValue.includes(leftValue);
   };
-  return fieldsConflict("campus") || fieldsConflict("location") || fieldsConflict("teacher");
+  return fieldsConflict("campus") || fieldsConflict("location") || courseTeachersConflict(left?.teacher, right?.teacher);
 }
 
 // 课程名相同不代表是同一条排课记录。一个课程可能在不同星期、节次或周次重复出现，
@@ -6186,20 +9493,55 @@ function courseScheduleText(course) {
 }
 
 function scheduleLocationParts(value) {
+  const raw = typeof value === "string" ? value : "";
+  if (raw) {
+    const hit = scheduleLocationPartsCache.get(raw);
+    if (hit !== undefined) return hit;
+  }
   const text = displayValue(value, "").replace(/\s+/g, " ").trim();
-  if (!text || /^[-—]$/.test(text)) return { campus: "", location: "" };
+  if (!text || /^[-—]$/.test(text)) {
+    const empty = Object.freeze({ campus: "", location: "" });
+    if (typeof value === "string") {
+      if (scheduleLocationPartsCache.size >= 2048) scheduleLocationPartsCache.clear();
+      scheduleLocationPartsCache.set(raw, empty);
+    }
+    return empty;
+  }
   // 旧缓存里可能把“周次 教师 校区 教室”整体写进 location；先按课程文本
   // 解析，避免迁移时把周次和教师错误地当成教室。
   if (/(?:第\s*)?[0-9一二两三四五六七八九十百]+(?:\s*[-~至—–－]\s*[0-9一二两三四五六七八九十百]+)?\s*周/.test(text)
     && /校区|线上|网络平台/.test(text)) {
     const parsed = parseCourseText(text);
-    if (parsed.campus || parsed.location) return { campus: parsed.campus, location: parsed.location };
+    if (parsed.campus || parsed.location) {
+      const res = Object.freeze({ campus: parsed.campus, location: parsed.location });
+      if (typeof value === "string") {
+        if (scheduleLocationPartsCache.size >= 2048) scheduleLocationPartsCache.clear();
+        scheduleLocationPartsCache.set(raw, res);
+      }
+      return res;
+    }
   }
-  return splitCampusLocationText(text);
+  const res = splitCampusLocationText(text);
+  if (typeof value === "string") {
+    if (scheduleLocationPartsCache.size >= 2048) scheduleLocationPartsCache.clear();
+    scheduleLocationPartsCache.set(raw, res);
+  }
+  return res;
 }
 
 function courseLocationParts(course) {
   if (course?.source === "local") return { campus: "", location: displayValue(course?.location, "") };
+  if (course && typeof course === "object") {
+    const cached = courseLocationPartsWeakCache.get(course);
+    if (cached
+      && cached.source === course.source
+      && cached.location === course.location
+      && cached.campus === course.campus
+      && cached.detail === course.detail
+      && cached.raw === course.raw) {
+      return cached.value;
+    }
+  }
   const direct = scheduleLocationParts(course?.location);
   const rawLocationValues = textValuesFromKeys(course?.raw, SCHEDULE_LOCATION_ALIASES);
   const rawLocationParts = rawLocationValues
@@ -6217,7 +9559,18 @@ function courseLocationParts(course) {
     || rawLocationParts.find((parts) => parts.location)?.location
     || detailParts.location
     || "";
-  return { campus, location };
+  const value = { campus, location };
+  if (course && typeof course === "object") {
+    courseLocationPartsWeakCache.set(course, {
+      source: course.source,
+      location: course.location,
+      campus: course.campus,
+      detail: course.detail,
+      raw: course.raw,
+      value
+    });
+  }
+  return value;
 }
 
 function courseLocationText(course, includeCampus = false) {
@@ -6285,14 +9638,27 @@ function stableOccurrenceId(course) {
 
 function linkScheduleRecords(courses, details) {
   const linkedCourses = courses.map(course => ({ ...course, courseId: stableCourseId(course) }));
+  const byCourseId = new Map();
+  const identityIndex = buildCourseIdentityIndex([], true);
+  for (let i = 0; i < linkedCourses.length; i += 1) {
+    const course = linkedCourses[i];
+    if (course.courseId && !byCourseId.has(course.courseId)) byCourseId.set(course.courseId, i);
+    addToCourseIdentityIndex(identityIndex, course, i);
+  }
   const linkedDetails = details.map(detail => {
-    let index = detail.courseId ? linkedCourses.findIndex(course => course.courseId === detail.courseId) : -1;
+    let index = detail.courseId && byCourseId.has(detail.courseId) ? byCourseId.get(detail.courseId) : -1;
     if (index < 0 && !detail.courseId && Number.isInteger(detail.sourceCourseIndex)
       && courseIdentityMatches(linkedCourses[detail.sourceCourseIndex], detail)) index = detail.sourceCourseIndex;
-    if (index < 0 && !detail.courseId) index = linkedCourses.findIndex(course => courseIdentityMatches(course, detail));
+    if (index < 0 && !detail.courseId) {
+      const found = findInCourseIdentityIndex(identityIndex, detail, (idx) => courseIdentityMatches(linkedCourses[idx], detail));
+      if (found !== undefined) index = found;
+    }
     if (index < 0) {
       index = linkedCourses.length;
-      linkedCourses.push({ ...detail, courseId: stableCourseId(detail) });
+      const added = { ...detail, courseId: stableCourseId(detail) };
+      linkedCourses.push(added);
+      if (added.courseId && !byCourseId.has(added.courseId)) byCourseId.set(added.courseId, index);
+      addToCourseIdentityIndex(identityIndex, added, index);
     }
     const linked = { ...detail, occurrenceRecord: true, courseId: linkedCourses[index].courseId, sourceCourseIndex: index };
     return { ...linked, occurrenceId: stableOccurrenceId(linked) };
@@ -6311,20 +9677,27 @@ function inspectScheduleResponse(result, kind) {
   if (responseCode !== undefined && !["0", "200", "ok", "success"].includes(String(responseCode).toLowerCase())) {
     return { ok: false, error: "接口返回失败" };
   }
-  const extracted = extractCourseRows(payload);
+  const arrangedList = kind === "grid" ? findArrangedScheduleList(payload) : null;
+  const extracted = Array.isArray(arrangedList)
+    ? arrangedList.filter(item => item && typeof item === "object" && !Array.isArray(item))
+    : extractCourseRows(payload);
   const rows = extracted.filter(row => hasDisplayValue(valueOf(row, ["courseName", "KCM", "KCMC", "course", "name"], "")));
   const page = findPagedCourseCollection(payload);
   const total = page ? Number(page.totalSize ?? page.total ?? page.totalRows ?? page.totalCount) : NaN;
   if (Number.isFinite(total) && total > rows.length) return { ok: false, error: "排课数据未读取完整" };
   if (rows.length) {
     if (rows.length !== extracted.length) return { ok: false, error: "部分课程无法识别" };
-    if (kind === "grid" && rows.some(row => !hasGridScheduleData(row))) return { ok: false, error: "网格格式无法识别" };
+    if (kind === "grid") {
+      const gridRows = rows.filter(hasGridScheduleData);
+      if (!gridRows.length) return { ok: false, error: "网格格式无法识别" };
+      return { ok: true, rows: gridRows };
+    }
     return { ok: true, rows };
   }
   // Only recognized empty collections count as evidence. {} / null / error
   // pages are not evidence that the school has cancelled every meeting.
   const knownEmpty = value => Array.isArray(value) && value.length === 0;
-  const empty = knownEmpty(payload) || ["rows", "data", "datas", "courses", "list", "scheduleDetail"]
+  const empty = knownEmpty(arrangedList) || knownEmpty(payload) || ["rows", "data", "datas", "courses", "list", "scheduleDetail"]
     .some(key => knownEmpty(payload[key])) || (page && knownEmpty(page.rows) && total === 0);
   return empty ? { ok: true, rows: [], explicitEmpty: total === 0 } : { ok: false, error: "未识别到有效课表集合" };
 }
@@ -6364,7 +9737,7 @@ function reconcileScheduleSources(previous, listResult, gridResult, now = new Da
   const legacy = previous?.scheduleSources?.legacy || (!previous?.scheduleSources && previous?.courses?.length
     ? { courses: previous.courses, occurrences: cacheScheduleDetailRows(previous) } : null);
   if (legacy && !(sources.list.updatedAt && sources.grid.updatedAt)) sources.legacy = legacy;
-  const inputs = Object.values(sources);
+  const inputs = [sources.grid, sources.legacy, sources.list].filter(Boolean);
   const withoutOwnership = row => {
     const { courseId, occurrenceId, sourceCourseIndex, sourceDetailIndex, ...record } = row;
     return record;
@@ -6408,14 +9781,18 @@ function mergeCourseSources(listRows, gridRows) {
 
   // 先去掉网格接口内部的完全重复行；不同星期/节次/周次的同名课程不会被去重。
   const merged = [];
+  const mergedIndex = buildCourseIdentityIndex([], false);
   gridCourses.forEach((gridCourse) => {
-    const target = merged.find((existing) => sameCourse(existing, gridCourse));
+    const target = findSameCourseInIndex(mergedIndex, gridCourse);
     if (target) mergeCourseFields(target, gridCourse);
-    else merged.push(gridCourse);
+    else {
+      merged.push(gridCourse);
+      addToCourseIdentityIndex(mergedIndex, gridCourse);
+    }
   });
 
   listCourses.forEach((listCourse) => {
-    const target = merged.find((gridCourse) => sameCourse(gridCourse, listCourse));
+    const target = findSameCourseInIndex(mergedIndex, listCourse);
     if (target) {
       mergeCourseFields(target, listCourse);
       return;
@@ -6423,12 +9800,13 @@ function mergeCourseSources(listRows, gridRows) {
 
     // 列表接口有时返回一条包含多个星期/节次的汇总记录。网格已经拆成精确的
     // 单条安排时，只把汇总行作为补充来源，不能再渲染成一张重复课程卡片。
-    const identityCandidate = merged.find((gridCourse) => courseIdentityMatches(gridCourse, listCourse));
+    const identityCandidate = findInCourseIdentityIndex(mergedIndex, listCourse, (gridCourse) => courseIdentityMatches(gridCourse, listCourse));
     if (identityCandidate && isAggregateCourseRecord(listCourse)) {
       mergeCourseFields(identityCandidate, listCourse);
       return;
     }
     merged.push(listCourse);
+    addToCourseIdentityIndex(mergedIndex, listCourse);
   });
   return merged;
 }
@@ -6445,6 +9823,7 @@ function mergePersonalCourseSources(listRows, gridRows) {
   const listDetailCourses = expandCourseRows((listRows || []).filter(row => !row.arrangementsComplete));
   const scheduledGridCourses = gridDetailCourses.filter(hasSchedulePlacement);
   const scheduledListCourses = listDetailCourses.filter(hasSchedulePlacement);
+  const gridIndex = buildCourseIdentityIndex(scheduledGridCourses, false);
   // 网格是个人课表的权威来源；列表只为网格没有覆盖到的课程提供回退。
   // 这一步会排除原系统列表中的未排课记录，也不会把同一门课的汇总
   // 时间地点串再拆成一组重复的网格卡片。
@@ -6452,37 +9831,47 @@ function mergePersonalCourseSources(listRows, gridRows) {
     ...scheduledGridCourses,
     // 只过滤已经被网格完整覆盖的同一排课；不能因为课程身份相同就
     // 丢掉列表里另一星期、另一节次、另一周次或另一教室的安排。
-    ...scheduledListCourses.filter((detail) => (
-      !scheduledGridCourses.some((gridCourse) => sameCourse(gridCourse, detail))
-    ))
+    ...scheduledListCourses.filter((detail) => !findSameCourseInIndex(gridIndex, detail))
   ];
   const courses = [];
-  const findIdentityIndex = (course) => courses.findIndex((existing) => courseIdentityMatches(existing, course));
+  const coursesIndex = buildCourseIdentityIndex([], true);
+  const findIdentityIndex = (course) => {
+    const found = findInCourseIdentityIndex(coursesIndex, course, (idx) => courseIdentityMatches(courses[idx], course));
+    return found === undefined ? -1 : found;
+  };
 
   listCourses.forEach((course) => {
     const index = findIdentityIndex(course);
     if (index >= 0) mergeCourseFields(courses[index], course);
-    else courses.push(course);
+    else {
+      const nextIndex = courses.length;
+      courses.push(course);
+      addToCourseIdentityIndex(coursesIndex, course, nextIndex);
+    }
   });
 
   const scheduleDetail = [];
+  const detailIndex = buildCourseIdentityIndex([], false);
   detailCourses.forEach((detail) => {
     let sourceCourseIndex = findIdentityIndex(detail);
     if (sourceCourseIndex < 0) {
       sourceCourseIndex = courses.length;
-      courses.push({ ...detail });
+      const cloned = { ...detail };
+      courses.push(cloned);
+      addToCourseIdentityIndex(coursesIndex, cloned, sourceCourseIndex);
     }
     // 列表接口通常有课程类别、学分等元数据，网格接口通常有可靠的
     // 星期/节次；两者都回填到课程卡片和详情中。
     mergeCourseFields(courses[sourceCourseIndex], detail);
     mergeCourseFields(detail, courses[sourceCourseIndex]);
     detail.sourceCourseIndex = sourceCourseIndex;
-    const existing = scheduleDetail.find((candidate) => sameCourse(candidate, detail));
+    const existing = findSameCourseInIndex(detailIndex, detail);
     if (existing) {
       mergeCourseFields(existing, detail);
       return;
     }
     scheduleDetail.push(detail);
+    addToCourseIdentityIndex(detailIndex, detail);
   });
 
   return linkScheduleRecords(courses, scheduleDetail);
@@ -6507,7 +9896,8 @@ async function loadTermData(requestId = refreshRequestSequence) {
     ["绩点", () => getScore("api/wdcj/queryPjxfjd.do")],
     ["考试安排", () => getHome("student/exams.do", { termCode })],
     ["课程列表", () => getHome("student/courses.do", { termCode })],
-    ["排课网格", () => postNativeScheduleDetail(termCode)]
+    ["排课网格", () => postNativeScheduleDetail(termCode)],
+    ["未排考安排", () => loadExamArrangement(termCode)]
   ];
   let completed = 0;
   updateAndroidSyncProgress("正在读取课程、成绩和考试安排…", 0, tasks.length);
@@ -6523,13 +9913,13 @@ async function loadTermData(requestId = refreshRequestSequence) {
   )));
 
   if (requestId !== refreshRequestSequence || state.termCode !== termCode) return false;
-  const [scoreResult, fullScoreResult, allScoreResult, gpaResult, examResult, courseResult, scheduleResult] = results;
+  const [scoreResult, fullScoreResult, allScoreResult, gpaResult, examResult, courseResult, scheduleResult, examArrangementResult] = results;
   const homeScoreRows = scoreResult.status === "fulfilled" ? rowsOf(scoreResult.value) : [];
   const fullScoreRows = fullScoreResult.status === "fulfilled" && Array.isArray(fullScoreResult.value) ? fullScoreResult.value : [];
   const scoreRows = fullScoreRows.length ? fullScoreRows : homeScoreRows;
   const scoreEndpointResolved = scoreResult.status === "fulfilled" || fullScoreResult.status === "fulfilled";
-  const examLive = examResult.status === "fulfilled";
-  const liveStudentId = [scoreResult, fullScoreResult, allScoreResult, gpaResult, examResult, courseResult, scheduleResult]
+  const examEndpointResolved = examResult.status === "fulfilled" || examArrangementResult.status === "fulfilled";
+  const liveStudentId = [scoreResult, fullScoreResult, allScoreResult, gpaResult, examResult, courseResult, scheduleResult, examArrangementResult]
     .filter((result) => result.status === "fulfilled")
     .map((result) => findStudentId(result.value))
     .find(Boolean) || "";
@@ -6552,20 +9942,6 @@ async function loadTermData(requestId = refreshRequestSequence) {
   }
   if (requestId !== refreshRequestSequence || state.termCode !== termCode) return false;
 
-  // 空数组可能只是接口暂时没有把结果页返回完整；已有缓存时不要因为
-  // 这种“成功但空”的响应覆盖上一次可用数据。
-  const scoreEndpointLive = scoreEndpointResolved && (scoreRows.length > 0 || !cachedTerm?.scores?.length);
-
-  if (scoreEndpointLive) {
-    state.data.scores = scoreRows.map(mapScore);
-    queueNewScoreReminder(
-      termCode,
-      state.data.scores,
-      cachedTerm && Array.isArray(cachedTerm.scores) ? cachedTerm.scores : null
-    );
-  } else if (Array.isArray(cachedTerm?.scores)) {
-    state.data.scores = cachedTerm.scores;
-  }
   const reportedGpa = gpaResult.status === "fulfilled"
     ? findGpa(gpaResult.value)
     : scoreResult.status === "fulfilled" ? findGpa(scoreResult.value) : "—";
@@ -6574,6 +9950,37 @@ async function loadTermData(requestId = refreshRequestSequence) {
     ? allScoreResult.value
     : { rows: [], queriedCodes: allScoreTermCodes, successfulCodes: [], populatedCodes: [], failedCodes: allScoreTermCodes };
   const allScoreRows = Array.isArray(allScoreBundle.rows) ? allScoreBundle.rows : [];
+  const schedule = reconcileScheduleSources(cachedTerm, courseResult, scheduleResult);
+  // 空数组可能只是接口暂时没有把结果页返回完整；已有缓存时不要因为
+  // 这种“成功但空”的响应覆盖上一次可用数据。
+  const scoreEndpointLive = scoreEndpointResolved && (scoreRows.length > 0 || !cachedTerm?.scores?.length);
+
+  if (scoreEndpointLive) {
+    state.data.scores = reconcileTermScoreRows(
+      termCode,
+      fullScoreRows,
+      homeScoreRows,
+      allScoreRows,
+      cachedTerm?.scores,
+      schedule.courses?.length ? schedule.courses : state.data.courses,
+      state.personalCache.scoreDetails
+    );
+    queueNewScoreReminder(
+      termCode,
+      state.data.scores,
+      cachedTerm && Array.isArray(cachedTerm.scores) ? cachedTerm.scores : null
+    );
+  } else if (Array.isArray(cachedTerm?.scores)) {
+    state.data.scores = reconcileTermScoreRows(
+      termCode,
+      cachedTerm.scores,
+      [],
+      allScoreRows,
+      [],
+      schedule.courses?.length ? schedule.courses : state.data.courses,
+      state.personalCache.scoreDetails
+    );
+  }
   // 聚合成绩请求可能返回一个“成功但空数组”的占位响应。已有缓存时，
   // 这种响应不能把完整累计成绩和 GPA 清空；新账号没有缓存时则可以接受为空。
   const allScoresLive = allScoreResult.status === "fulfilled"
@@ -6600,20 +10007,29 @@ async function loadTermData(requestId = refreshRequestSequence) {
     state.data.gpaMeta = { ...emptyPersonalData().gpaMeta, ...cachedTerm.gpaMeta };
     state.data.gpa = displayValue(cachedTerm.gpa, state.data.gpa || "—");
   }
-  const examRows = examResult.status === "fulfilled" ? rowsOf(examResult.value).map(mapExam) : [];
-  if (examLive && (examRows.length > 0 || !cachedTerm?.exams?.length)) {
+  const homeExamRows = examResult.status === "fulfilled" ? rowsOf(examResult.value) : [];
+  const arrangementPayload = examArrangementResult.status === "fulfilled" ? examArrangementResult.value : null;
+  const examRows = examEndpointResolved
+    ? mergeExamSources(homeExamRows, arrangementPayload, cachedTerm?.exams, examArrangementResult.status === "fulfilled")
+    : [];
+  const examEndpointLive = examEndpointResolved && (examRows.length > 0 || !cachedTerm?.exams?.length);
+  if (examEndpointLive) {
     state.data.exams = examRows;
+    queueNewExamReminder(
+      termCode,
+      state.data.exams,
+      cachedTerm && Array.isArray(cachedTerm.exams) ? cachedTerm.exams : null
+    );
   } else if (Array.isArray(cachedTerm?.exams)) {
-    state.data.exams = cachedTerm.exams;
+    state.data.exams = normalizeCachedExamRows(cachedTerm.exams);
   }
-  const schedule = reconcileScheduleSources(cachedTerm, courseResult, scheduleResult);
   const courseLive = schedule.changed;
   const { changed, ...scheduleData } = schedule;
   Object.assign(state.data, scheduleData);
   const now = new Date().toISOString();
   state.data.updatedAtByDomain = { ...(cachedTerm?.updatedAtByDomain || {}) };
   if (scoreEndpointLive) state.data.updatedAtByDomain.scores = now;
-  if (examLive && (examRows.length || !cachedTerm?.exams?.length)) state.data.updatedAtByDomain.exams = now;
+  if (examEndpointLive) state.data.updatedAtByDomain.exams = now;
   if (gpaLive || allScoresLive) state.data.updatedAtByDomain.gpa = now;
   if (schedule.scheduleSync.complete) state.data.updatedAtByDomain.schedule = now;
   for (const [kind, source] of Object.entries(schedule.scheduleSources)) {
@@ -6623,11 +10039,12 @@ async function loadTermData(requestId = refreshRequestSequence) {
   }
 
   results.forEach((result, index) => {
-    if (result.status === "rejected" && ![1, 2, 3, 6].includes(index)) {
+    if (result.status === "rejected" && ![1, 2, 3, 6, 7].includes(index)) {
+      if (index === 4 && examEndpointResolved) return;
       state.errors.push(result.reason?.message || "部分数据读取失败");
     }
   });
-  const liveEndpointCount = [scoreEndpointLive, allScoresLive, gpaLive, examLive, courseLive].filter(Boolean).length;
+  const liveEndpointCount = [scoreEndpointLive, allScoresLive, gpaLive, examEndpointResolved, courseLive].filter(Boolean).length;
   const hasLiveData = liveEndpointCount > 0;
   state.personalCache.lastLiveEndpointCount = liveEndpointCount;
   state.loading = false;
@@ -6925,12 +10342,149 @@ async function queryAllSchedule() {
   render();
 }
 
-function setConnection(text, type) {
-  elements.connection.textContent = text;
-  elements.connection.className = `connection is-${type}`;
+const SEARCH_ICON_SVG = '<svg class="search-input-icon" viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="7" fill="none" stroke="currentColor" stroke-width="1.9"/><path d="m20 20-3.5-3.5" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"/></svg>';
+
+function wrapSearchInputMarkup(inputHtml, hasValue = false) {
+  return `<span class="search-input-wrap">${SEARCH_ICON_SVG}${inputHtml}<button class="search-clear-btn" type="button" data-action="clear-search-input" aria-label="清除搜索"${hasValue ? "" : " hidden"}>×</button></span>`;
 }
 
-function showToast(text = "", type = "success", category = "default") {
+function renderRollingNumberMarkup(value, extraClass = "") {
+  const raw = String(value ?? "—");
+  const chars = [...raw].map((ch) => {
+    if (/^\d$/.test(ch)) {
+      return `<span class="rolling-digit-col" data-digit="${ch}"><span class="rolling-digit-strip" style="--digit-index: ${ch}"><span>0</span><span>1</span><span>2</span><span>3</span><span>4</span><span>5</span><span>6</span><span>7</span><span>8</span><span>9</span></span></span>`;
+    }
+    return `<span class="rolling-char">${escapeHtml(ch)}</span>`;
+  }).join("");
+  return `<span class="rolling-number${extraClass ? ` ${extraClass}` : ""}" data-value="${escapeHtml(raw)}" aria-label="${escapeHtml(raw)}">${chars}</span>`;
+}
+
+function renderSplitFlapMarkup(value, unit = "") {
+  const raw = String(value ?? "");
+  if (!raw) return "";
+  const chips = [...raw].map((ch) => `<span class="split-flap-chip">${escapeHtml(ch)}</span>`).join("");
+  return `<span class="split-flap" aria-label="${escapeHtml(raw + unit)}">${chips}${unit ? `<span class="split-flap-unit">${escapeHtml(unit)}</span>` : ""}</span>`;
+}
+
+function renderDurationSplitFlap(minutes) {
+  const total = Math.max(0, Math.round(Number(minutes) || 0));
+  if (total < 60) return renderSplitFlapMarkup(String(total), "分");
+  const hours = Math.floor(total / 60);
+  const rest = total % 60;
+  return rest
+    ? `${renderSplitFlapMarkup(String(hours), "时")}${renderSplitFlapMarkup(String(rest), "分")}`
+    : renderSplitFlapMarkup(String(hours), "时");
+}
+
+function setConnection(text, type) {
+  if (!elements.connection) return;
+  const kind = type || "loading";
+  elements.connection.className = `connection is-${kind} has-status-indicator`;
+  const syncTotal = Number(state.androidLogin?.syncTotal || 0);
+  const syncCompleted = Number(state.androidLogin?.syncCompleted || 0);
+  const progressMarkup = kind === "loading" && syncTotal > 0
+    ? ` <span class="status-island-progress">${renderRollingNumberMarkup(`${syncCompleted}/${syncTotal}`)}</span>`
+    : "";
+  const indicator = kind === "loading"
+    ? `<span class="kokonut-loader-rings" aria-hidden="true"></span>`
+    : `<span class="status-island-dot" aria-hidden="true"></span>`;
+  if ("innerHTML" in elements.connection) {
+    elements.connection.innerHTML = `${indicator}<span class="status-island-text">${escapeHtml(text)}${progressMarkup}</span>`;
+  } else {
+    elements.connection.textContent = text;
+  }
+}
+
+function toastSemanticIconSvg(type) {
+  if (type === "success") {
+    return '<svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path class="toast-check-path" d="m8.5 12.2 2.4 2.4 4.8-5"/></svg>';
+  }
+  if (type === "error") {
+    return '<svg class="toast-alert-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 4 3.5 19h17L12 4Z"/><path d="M12 10v4m0 3h.01"/></svg>';
+  }
+  return '<svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 11v5m0-8h.01"/></svg>';
+}
+
+function bindToastSwipeDismiss(toast) {
+  if (!toast?.addEventListener) return;
+  let drag = null;
+  toast.addEventListener("pointerdown", (event) => {
+    if (event.isPrimary === false || (event.button != null && event.button !== 0)) return;
+    if (event.target?.closest?.("button")) return;
+    drag = { id: event.pointerId, startX: event.clientX, dx: 0, dragging: false };
+  });
+  toast.addEventListener("pointermove", (event) => {
+    if (!drag || event.pointerId !== drag.id) return;
+    const dx = event.clientX - drag.startX;
+    if (!drag.dragging && Math.abs(dx) < 6) return;
+    if (!drag.dragging) {
+      drag.dragging = true;
+      toast.classList?.add("is-toast-dragging");
+      try { toast.setPointerCapture?.(event.pointerId); } catch { /* ignore */ }
+    }
+    drag.dx = dx;
+    toast.style?.setProperty?.("--toast-drag-x", `${dx.toFixed(1)}px`);
+    if (toast.style) toast.style.opacity = String(Math.max(0.2, 1 - Math.abs(dx) / 140));
+  });
+  const endDrag = (event) => {
+    if (!drag || event.pointerId !== drag.id) return;
+    const current = drag;
+    drag = null;
+    toast.classList?.remove("is-toast-dragging");
+    if (!current.dragging) return;
+    if (event.type === "pointerup" && Math.abs(current.dx) > 64) {
+      window.clearTimeout(toastTimer);
+      if (toast.parentElement === elements.toastRegion) elements.toastRegion.replaceChildren();
+    } else {
+      toast.style?.removeProperty?.("--toast-drag-x");
+      if (toast.style) toast.style.opacity = "";
+    }
+  };
+  toast.addEventListener("pointerup", endDrag);
+  toast.addEventListener("pointercancel", endDrag);
+}
+
+let activeUndoPillTimer = 0;
+
+function dismissUndoToast() {
+  window.clearTimeout(activeUndoPillTimer);
+  activeUndoPillTimer = 0;
+  const existing = document.querySelector?.(".kokonut-undo-pill");
+  if (existing) existing.remove?.();
+}
+
+function showUndoToast(label, onUndo, durationMs = 5000) {
+  if (!document?.body?.appendChild || typeof document.createElement !== "function") return null;
+  dismissUndoToast();
+  const safeDuration = Math.max(1200, Number(durationMs) || 5000);
+  const pill = document.createElement("div");
+  pill.className = "kokonut-undo-pill";
+  pill.setAttribute("role", "status");
+  pill.setAttribute("aria-live", "polite");
+  pill.style?.setProperty?.("--undo-duration", `${safeDuration}ms`);
+  pill.style?.setProperty?.("--undo-ring-circ", "50.265");
+  pill.innerHTML = `<svg class="undo-pill-ring" viewBox="0 0 20 20" aria-hidden="true"><circle class="undo-ring-track" cx="10" cy="10" r="8"/><circle class="undo-ring-progress" cx="10" cy="10" r="8"/></svg><span class="undo-pill-label">${escapeHtml(label)}</span><button class="undo-pill-btn" type="button">撤销</button>`;
+  let undoBtn = pill.querySelector?.(".undo-pill-btn");
+  if (!undoBtn && typeof document.createElement === "function") {
+    undoBtn = document.createElement("button");
+    undoBtn.className = "undo-pill-btn";
+    undoBtn.type = "button";
+    undoBtn.textContent = "撤销";
+    pill.appendChild?.(undoBtn);
+  }
+  undoBtn?.addEventListener?.("click", () => {
+    dismissUndoToast();
+    try { onUndo?.(); } catch { /* ignore */ }
+  });
+  document.body.appendChild(pill);
+  activeUndoPillTimer = window.setTimeout(() => {
+    if (pill.isConnected !== false) pill.remove?.();
+    activeUndoPillTimer = 0;
+  }, safeDuration);
+  return pill;
+}
+
+function showToast(text = "", type = "success", category = "default", options = {}) {
   if (!elements.toastRegion) return;
   if (!text) {
     window.clearTimeout(toastTimer);
@@ -6945,13 +10499,26 @@ function showToast(text = "", type = "success", category = "default") {
     return;
   }
   window.clearTimeout(toastTimer);
+  const kind = type || "info";
+  const duration = Number(options?.durationMs) || (kind === "error" ? 5600 : kind === "info" ? 4200 : 3200);
   const toast = document.createElement("div");
-  toast.className = `toast toast-${type || "info"}`;
+  toast.className = `toast toast-${kind}`;
   toast.dataset.category = category;
-  toast.setAttribute("role", type === "error" ? "alert" : "status");
-  toast.textContent = text;
+  toast.setAttribute("role", kind === "error" ? "alert" : "status");
+  toast.style?.setProperty?.("--toast-duration", `${duration}ms`);
+  const undoMarkup = typeof options?.onUndo === "function"
+    ? `<button class="toast-undo-btn" type="button">撤销</button>`
+    : "";
+  toast.innerHTML = `<span class="toast-icon" aria-hidden="true">${toastSemanticIconSvg(kind)}</span><span class="toast-text">${escapeHtml(text)}</span>${undoMarkup}<span class="toast-progress" aria-hidden="true"></span>`;
+  if (typeof options?.onUndo === "function") {
+    toast.querySelector?.(".toast-undo-btn")?.addEventListener?.("click", () => {
+      window.clearTimeout(toastTimer);
+      if (toast.parentElement === elements.toastRegion) elements.toastRegion.replaceChildren();
+      try { options.onUndo(); } catch { /* ignore */ }
+    });
+  }
+  bindToastSwipeDismiss(toast);
   elements.toastRegion.replaceChildren(toast);
-  const duration = type === "error" ? 5600 : type === "info" ? 4200 : 3200;
   toastTimer = window.setTimeout(() => {
     if (toast.parentElement === elements.toastRegion) elements.toastRegion.replaceChildren();
   }, duration);
@@ -6984,7 +10551,7 @@ function sectionHeading(title, copy, action = "") {
 }
 
 function emptyCard(title, copy, action = "") {
-  return `<div class="empty-card"><h3>${escapeHtml(title)}</h3><p>${escapeHtml(copy)}</p>${action}</div>`;
+  return `<div class="empty-card empty-card-stacked"><span class="empty-card-back-left" aria-hidden="true"></span><span class="empty-card-back-right" aria-hidden="true"></span><div class="empty-card-front"><h3>${escapeHtml(title)}</h3><p>${escapeHtml(copy)}</p>${action}</div></div>`;
 }
 
 function loadingCard(copy = "正在读取教务接口…") {
@@ -7116,10 +10683,10 @@ function overviewCoursePlace(course) {
   return [courseLocationText(course), course?.teacher].filter(Boolean).join(" · ") || "地点待识别";
 }
 
-function overviewCourseMeta(course) {
+function overviewCourseMeta(course, { includeEndTime = true } = {}) {
   const range = overviewClockRange(course);
   const section = courseSectionLabel(course);
-  return [section !== "节次待识别" ? section : "", range.endText ? `结束 ${range.endText}` : ""].filter(Boolean).join(" · ") || "节次待识别";
+  return [section !== "节次待识别" ? section : "", includeEndTime && range.endText ? `结束 ${range.endText}` : ""].filter(Boolean).join(" · ") || "节次待识别";
 }
 
 function overviewDurationText(minutes) {
@@ -7135,9 +10702,41 @@ function renderOverviewUtilities() {
 }
 
 function filterRows(rows, keys, text) {
-  const query = text.trim().toLowerCase();
+  if (!Array.isArray(rows) || !rows.length) return rows || [];
+  const query = String(text ?? "").trim().toLowerCase();
   if (!query) return rows;
-  return rows.filter((row) => keys.some((key) => String(row[key] ?? "").toLowerCase().includes(query)));
+  const keysList = Array.isArray(keys) ? keys : [];
+  if (query.includes("\0")) {
+    return rows.filter((row) => keysList.some((key) => String(row[key] ?? "").toLowerCase().includes(query)));
+  }
+  const keysKey = keysList.join("|");
+  const out = [];
+  for (let i = 0; i < rows.length; i += 1) {
+    const row = rows[i];
+    if (!row || typeof row !== "object") continue;
+    let rowMap = filterRowHaystackWeakCache.get(row);
+    let entry = rowMap ? rowMap.get(keysKey) : undefined;
+    let valid = Boolean(entry);
+    if (valid) {
+      for (let k = 0; k < keysList.length; k += 1) {
+        if (row[keysList[k]] !== entry.vals[k]) { valid = false; break; }
+      }
+    }
+    if (!valid) {
+      const vals = new Array(keysList.length);
+      const parts = new Array(keysList.length);
+      for (let k = 0; k < keysList.length; k += 1) {
+        const v = row[keysList[k]];
+        vals[k] = v;
+        parts[k] = v === undefined || v === null ? "" : String(v);
+      }
+      entry = { vals, hay: parts.join("\0").toLowerCase() };
+      if (!rowMap) { rowMap = new Map(); filterRowHaystackWeakCache.set(row, rowMap); }
+      rowMap.set(keysKey, entry);
+    }
+    if (entry.hay.includes(query)) out.push(row);
+  }
+  return out;
 }
 
 function scoreStatusTag(status) {
@@ -7148,10 +10747,15 @@ function scoreStatusTag(status) {
 }
 
 function scoreSemanticClass(row = {}) {
-  const text = [row.score, row.status].filter(Boolean).join(" ");
-  if (/不及格|不通过|不合格|未通过|挂科|fail/i.test(text)) return "score-cell-danger";
-  if (/修读中|进行中|待发布|缺考|缓考/i.test(text)) return "score-cell-progress";
-  return "";
+  const scoreVal = row?.score || "";
+  const statusVal = row?.status || "";
+  const cacheKey = `${scoreVal}\0${statusVal}`;
+  if (scoreSemanticClassCache.has(cacheKey)) return scoreSemanticClassCache.get(cacheKey);
+  const text = statusVal ? (scoreVal ? `${scoreVal} ${statusVal}` : statusVal) : String(scoreVal);
+  let cls = "";
+  if (/不及格|不通过|不合格|未通过|挂科|fail/i.test(text)) cls = "score-cell-danger";
+  else if (/修读中|进行中|待发布|缺考|缓考/i.test(text)) cls = "score-cell-progress";
+  return scoreSemanticClassCache.set(cacheKey, cls);
 }
 
 function renderScoreDetailModal() {
@@ -7160,16 +10764,16 @@ function renderScoreDetailModal() {
   const row = detail.row || {};
   const title = row.name || "成绩详情";
   if (detail.loading) {
-    return `<div class="modal-backdrop" role="presentation"><section class="detail-modal score-detail-modal" role="dialog" aria-modal="true" aria-label="成绩详情"><div class="detail-modal-head"><div><p class="eyebrow">SCORE DETAIL</p><h3>${escapeHtml(title)}</h3></div><button class="button button-ghost detail-modal-close" type="button" data-action="close-score-detail">关闭</button></div>${loadingCard("正在读取成绩分项…")}</section></div>`;
+    return `<div class="modal-backdrop" role="presentation"><section class="detail-modal score-detail-modal" role="dialog" aria-modal="true" aria-label="成绩详情">${SHEET_HANDLE_MARKUP}<div class="detail-modal-head"><div><p class="eyebrow">SCORE DETAIL</p><h3>${escapeHtml(title)}</h3></div><button class="button button-ghost detail-modal-close" type="button" data-action="close-score-detail">关闭</button></div>${loadingCard("正在读取成绩分项…")}</section></div>`;
   }
   if (detail.error) {
-    return `<div class="modal-backdrop" role="presentation"><section class="detail-modal score-detail-modal" role="dialog" aria-modal="true" aria-label="成绩详情"><div class="detail-modal-head"><div><p class="eyebrow">SCORE DETAIL</p><h3>${escapeHtml(title)}</h3></div><button class="button button-ghost detail-modal-close" type="button" data-action="close-score-detail">关闭</button></div><div class="error-card"><h3>分项成绩读取失败</h3><p>${escapeHtml(detail.error)}</p><button class="button button-ghost" type="button" data-action="retry-score-detail">重新读取</button></div></section></div>`;
+    return `<div class="modal-backdrop" role="presentation"><section class="detail-modal score-detail-modal" role="dialog" aria-modal="true" aria-label="成绩详情">${SHEET_HANDLE_MARKUP}<div class="detail-modal-head"><div><p class="eyebrow">SCORE DETAIL</p><h3>${escapeHtml(title)}</h3></div><button class="button button-ghost detail-modal-close" type="button" data-action="close-score-detail">关闭</button></div><div class="error-card"><h3>分项成绩读取失败</h3><p>${escapeHtml(detail.error)}</p><button class="button button-ghost" type="button" data-action="retry-score-detail">重新读取</button></div></section></div>`;
   }
   const data = detail.data || { score: row.score, gpa: row.gpa, passed: false, items: [] };
   const itemTable = data.items.length
     ? `<div class="score-detail-table-wrap"><table class="score-detail-table"><thead><tr><th>分项</th><th>成绩</th></tr></thead><tbody>${data.items.map((item) => `<tr><td>${escapeHtml(item.name)}</td><td class="score-detail-value">${escapeHtml(item.value)}</td></tr>`).join("")}</tbody></table></div>`
     : `<div class="schedule-note">教务系统没有返回可识别的分项成绩。</div>`;
-  return `<div class="modal-backdrop" role="presentation"><section class="detail-modal score-detail-modal" role="dialog" aria-modal="true" aria-label="成绩详情"><div class="detail-modal-head"><div><p class="eyebrow">SCORE DETAIL</p><h3>${escapeHtml(title)}</h3><p class="muted">${escapeHtml(row.code || "")}</p></div><button class="button button-ghost detail-modal-close" type="button" data-action="close-score-detail">关闭</button></div><div class="score-detail-summary"><div><span>总成绩</span><strong>${escapeHtml(data.score || "—")}</strong></div><div><span>绩点</span><strong>${escapeHtml(data.gpa || "—")}</strong></div><div><span>状态</span><strong>${data.passed ? "已通过" : "—"}</strong></div></div><h4 class="score-detail-heading">分项成绩</h4>${itemTable}</section></div>`;
+  return `<div class="modal-backdrop" role="presentation"><section class="detail-modal score-detail-modal" role="dialog" aria-modal="true" aria-label="成绩详情">${SHEET_HANDLE_MARKUP}<div class="detail-modal-head"><div><p class="eyebrow">SCORE DETAIL</p><h3>${escapeHtml(title)}</h3><p class="muted">${escapeHtml(row.code || "")}</p></div><button class="button button-ghost detail-modal-close" type="button" data-action="close-score-detail">关闭</button></div><div class="score-detail-summary"><div><span>总成绩</span><strong>${escapeHtml(data.score || "—")}</strong></div><div><span>绩点</span><strong>${escapeHtml(data.gpa || "—")}</strong></div><div><span>状态</span><strong>${data.passed ? "已通过" : "—"}</strong></div></div><h4 class="score-detail-heading">分项成绩</h4>${itemTable}</section></div>`;
 }
 
 async function openScoreDetail(index) {
@@ -7203,24 +10807,123 @@ function renderNewScoreReminderModal() {
   if (!pending) return "";
   const termName = state.terms.find((term) => term.code === pending.termCode)?.name || pending.termCode;
   const rows = pending.rows.map((row) => `<article class="new-score-reminder-row"><div><strong>${escapeHtml(row.name || "未命名课程")}</strong><small>${escapeHtml([row.code, row.credit ? `${row.credit} 学分` : "", row.status].filter(Boolean).join(" · "))}</small></div><span class="${scoreSemanticClass(row)}">${escapeHtml(row.score || "—")}</span></article>`).join("");
-  return `<div class="modal-backdrop" role="presentation" data-score-reminder-scope="${escapeHtml(pending.scope)}"><section class="detail-modal new-score-reminder-modal" role="dialog" aria-modal="true" aria-label="新成绩提醒"><div class="detail-modal-head"><div><p class="eyebrow">NEW SCORES</p><h3>有新成绩了</h3><p class="muted">${escapeHtml(termName)} · ${pending.rows.length} 门课程</p></div><button class="button button-primary detail-modal-close" type="button" data-action="acknowledge-new-scores">知道了</button></div><div class="new-score-reminder-list">${rows}</div><div class="settings-callout new-score-reminder-note"><strong>严格按学期提醒</strong><span>这里只比较当前查询学期与该学期已经确认过的成绩；首次查看其他学期只会建立基线，不会把整学期成绩都当成新增。</span></div></section></div>`;
+  return `<div class="modal-backdrop" role="presentation" data-score-reminder-scope="${escapeHtml(pending.scope)}"><section class="detail-modal new-score-reminder-modal" role="dialog" aria-modal="true" aria-label="新成绩提醒">${SHEET_HANDLE_MARKUP}<div class="detail-modal-head"><div><p class="eyebrow">NEW SCORES</p><h3>有新成绩了</h3><p class="muted">${escapeHtml(termName)} · ${pending.rows.length} 门课程</p></div><button class="button button-primary detail-modal-close" type="button" data-action="acknowledge-new-scores">知道了</button></div><div class="new-score-reminder-list">${rows}</div><div class="settings-callout new-score-reminder-note"><strong>严格按学期提醒</strong><span>这里只比较当前查询学期与该学期已经确认过的成绩；首次查看其他学期只会建立基线，不会把整学期成绩都当成新增。</span></div></section></div>`;
+}
+
+function renderNewExamReminderModal() {
+  const pending = currentExamReminder();
+  if (!pending) return "";
+  const termName = state.terms.find((term) => term.code === pending.termCode)?.name || pending.termCode;
+  const rows = pending.rows.map((row) => {
+    const slot = row.examSlot || row.session || "";
+    const meta = row.unarranged
+      ? [row.code, row.type || "考试", "暂未排考"].filter(Boolean).join(" · ")
+      : [row.date, row.start && row.end ? `${row.start}–${row.end}` : row.time, slot, row.place, row.seat ? `${row.seat}号` : ""].filter(Boolean).join(" · ");
+    const badge = row.unarranged ? "未排考" : row.status || "待考试";
+    return `<article class="new-score-reminder-row new-exam-reminder-row"><div><strong>${escapeHtml(row.name || "未命名考试")}</strong><small>${escapeHtml(meta)}</small></div><span class="new-exam-reminder-badge ${examStatusClass(badge)}">${escapeHtml(badge)}</span></article>`;
+  }).join("");
+  return `<div class="modal-backdrop" role="presentation" data-exam-reminder-scope="${escapeHtml(pending.scope)}"><section class="detail-modal new-score-reminder-modal" role="dialog" aria-modal="true" aria-label="新考试提醒">${SHEET_HANDLE_MARKUP}<div class="detail-modal-head"><div><p class="eyebrow">NEW EXAMS</p><h3>有新考试安排</h3><p class="muted">${escapeHtml(termName)} · ${pending.rows.length} 门课程</p></div><button class="button button-primary detail-modal-close" type="button" data-action="acknowledge-new-exams">知道了</button></div><div class="new-score-reminder-list">${rows}</div><div class="settings-callout new-score-reminder-note"><strong>严格按学期提醒</strong><span>这里只比较当前查询学期与该学期已经确认过的考试安排（含未排考转为已排考及时间地点变更）；首次查看其他学期只会建立基线，不会把历史考试当成新增。</span></div></section></div>`;
+}
+
+function scoreNumericValue(row = {}) {
+  const raw = String(row?.score ?? "").trim();
+  if (!raw) return null;
+  const num = Number(raw);
+  if (Number.isFinite(num) && num >= 0 && num <= 100) return num;
+  if (/优/.test(raw)) return 95;
+  if (/良/.test(raw)) return 85;
+  if (/中/.test(raw)) return 75;
+  if (/不及格|不合格|不通过|fail/i.test(raw)) return 50;
+  if (/及格|合格|通过|pass/i.test(raw)) return 65;
+  return null;
+}
+
+function scoreBandForRow(row = {}) {
+  const val = scoreNumericValue(row);
+  if (val === null) return "";
+  if (val >= 90) return "90+";
+  if (val >= 80) return "80-89";
+  if (val >= 70) return "70-79";
+  if (val >= 60) return "60-69";
+  return "<60";
+}
+
+function renderGpaDistributionStrip(allScores = []) {
+  if (!Array.isArray(allScores) || allScores.length < 2) return "";
+  const bands = [
+    { key: "90+", label: "90+", color: "var(--success-vivid)", count: 0 },
+    { key: "80-89", label: "80–89", color: "var(--info-vivid)", count: 0 },
+    { key: "70-79", label: "70–79", color: "var(--accent-indigo)", count: 0 },
+    { key: "60-69", label: "60–69", color: "var(--warning-vivid)", count: 0 },
+    { key: "<60", label: "<60", color: "var(--danger-vivid)", count: 0 }
+  ];
+  const byKey = new Map(bands.map((b) => [b.key, b]));
+  let graded = 0;
+  for (let i = 0; i < allScores.length; i += 1) {
+    const band = scoreBandForRow(allScores[i]);
+    if (!band) continue;
+    byKey.get(band).count += 1;
+    graded += 1;
+  }
+  if (graded < 2) return "";
+  const activeBand = state.scoresBandFilter || "";
+  const segments = bands.filter((b) => b.count > 0).map((b) => {
+    const pct = Math.round((b.count / graded) * 100);
+    const active = activeBand === b.key;
+    return `<button type="button" class="gpa-dist-seg${active ? " is-active" : ""}" data-action="select-gpa-band" data-band="${b.key}" style="--seg-weight: ${b.count}" data-tooltip="${escapeHtml(`${b.label} · ${b.count}门 (${pct}%)`)}" aria-pressed="${active}" aria-label="${escapeHtml(`${b.label} 分数段 ${b.count} 门`)}"></button>`;
+  }).join("");
+  const legend = bands.filter((b) => b.count > 0).map((b) => {
+    const active = activeBand === b.key;
+    return `<span class="gpa-dist-legend-item${active ? " is-active" : ""}"><span class="gpa-dist-swatch" style="background:${b.color}"></span><span>${escapeHtml(b.label)} · ${b.count}</span></span>`;
+  }).join("");
+  return `<div class="gpa-dist-card"><div class="gpa-dist-head"><span>成绩分段分布（共 ${graded} 门）</span>${activeBand ? `<button type="button" class="button button-link" data-action="select-gpa-band" data-band="${escapeHtml(activeBand)}">清除筛选 (${escapeHtml(activeBand)})</button>` : `<span class="muted">点击分段筛选</span>`}</div><div class="gpa-dist-bar" role="group" aria-label="成绩分段分布">${segments}</div><div class="gpa-dist-legend">${legend}</div></div>`;
 }
 
 function renderScores() {
-  const rows = filterRows(state.data.scores, ["name", "code", "term", "category", "nature"], state.filters.scores);
-  const scoreMeta = (row) => [row.code, row.category, row.examType, row.retake, row.status].filter(Boolean).join(" · ");
-  const table = rows.length ? `<div class="table-wrap score-desktop-table"><table class="score-table"><thead><tr><th>课程</th><th>学分</th><th>成绩</th><th>绩点</th><th>性质</th><th>学期</th></tr></thead><tbody>${rows.map((row) => {
-    const index = state.data.scores.indexOf(row);
-    const score = row.detailId
-      ? `<button class="score-link" type="button" data-action="show-score-detail" data-score-index="${index}" title="点击查看分项成绩">${escapeHtml(row.score)}</button>`
-      : escapeHtml(row.score);
-    return `<tr><td class="primary-cell"><div class="score-course-cell"><strong>${escapeHtml(row.name)}</strong><small>${escapeHtml(scoreMeta(row))}</small></div></td><td>${escapeHtml(row.credit)}</td><td class="score-cell ${scoreSemanticClass(row)}">${score}</td><td>${escapeHtml(row.gpa)}</td><td>${escapeHtml(row.nature || row.category || "—")}</td><td>${escapeHtml(row.term)}</td></tr>`;
-  }).join("")}</tbody></table></div>` : emptyCard(state.filters.scores ? "没有匹配的成绩" : "所选学期暂无成绩", state.filters.scores ? "换一个课程名、课程号或类别关键词。" : "成绩以学校系统已发布的数据为准。", `<button class="button button-ghost" type="button" data-action="open-portal">打开培养板块</button>`);
-  const mobileList = rows.length ? `<div class="score-mobile-list">${rows.map((row) => {
-    const index = state.data.scores.indexOf(row);
-    const action = row.detailId ? ` data-action="show-score-detail" data-score-index="${index}"` : "";
-    return `<button class="score-mobile-row" type="button"${action}><span><strong>${escapeHtml(row.name)}</strong><small>${escapeHtml([row.credit ? `${row.credit} 学分` : "", row.gpa ? `绩点 ${row.gpa}` : "", row.nature || row.category || ""].filter(Boolean).join(" · "))}</small></span><span class="score-mobile-value ${scoreSemanticClass(row)}">${escapeHtml(row.score || "—")}</span></button>`;
-  }).join("")}</div>` : "";
+  const allScores = state.data.scores;
+  let rows = filterRows(allScores, ["name", "code", "term", "category", "nature"], state.filters.scores);
+  if (state.scoresBandFilter) {
+    rows = rows.filter((row) => scoreBandForRow(row) === state.scoresBandFilter);
+  }
+  let table = "";
+  let mobileList = "";
+  if (rows.length) {
+    const filtered = rows !== allScores;
+    let indexMap = null;
+    if (filtered) {
+      indexMap = new Map();
+      for (let i = 0; i < allScores.length; i += 1) {
+        if (!indexMap.has(allScores[i])) indexMap.set(allScores[i], i);
+      }
+    }
+    const tableRows = new Array(rows.length);
+    const mobileRows = new Array(rows.length);
+    for (let i = 0; i < rows.length; i += 1) {
+      const row = rows[i];
+      const index = filtered ? (indexMap.get(row) ?? -1) : i;
+      const semantic = scoreSemanticClass(row);
+      const escName = escapeHtml(row.name);
+      const escScore = escapeHtml(row.score);
+      const creditText = meaningfulDisplayValue(row.credit);
+      const escCredit = escapeHtml(creditText || "—");
+      const gpaDisplay = resolvedCourseGpaDisplay(row);
+      const escGpa = escapeHtml(gpaDisplay || "—");
+      const natureText = meaningfulDisplayValue(row.nature) || meaningfulDisplayValue(row.category);
+      const natureLabel = escapeHtml(natureText || "—");
+      const meta = joinNonEmpty(" · ", meaningfulDisplayValue(row.code), meaningfulDisplayValue(row.category), meaningfulDisplayValue(row.examType), meaningfulDisplayValue(row.retake), meaningfulDisplayValue(row.status));
+      const scoreCell = row.detailId
+        ? `<button class="score-link" type="button" data-action="show-score-detail" data-score-index="${index}" title="点击查看分项成绩">${escScore}</button>`
+        : escScore;
+      tableRows[i] = `<tr><td class="primary-cell"><div class="score-course-cell"><strong>${escName}</strong><small>${escapeHtml(meta)}</small></div></td><td>${escCredit}</td><td class="score-cell ${semantic}">${scoreCell}</td><td>${escGpa}</td><td>${natureLabel}</td><td>${escapeHtml(row.term)}</td></tr>`;
+      const action = row.detailId ? ` data-action="show-score-detail" data-score-index="${index}"` : "";
+      const mobileMeta = joinNonEmpty(" · ", creditText ? `${creditText} 学分` : "", gpaDisplay ? `绩点 ${gpaDisplay}` : "", natureText);
+      mobileRows[i] = `<button class="score-mobile-row" type="button"${action}><span><strong>${escName}</strong><small>${escapeHtml(mobileMeta)}</small></span><span class="score-mobile-value ${semantic}">${escapeHtml(row.score || "—")}</span></button>`;
+    }
+    table = `<div class="table-wrap score-desktop-table"><table class="score-table"><thead><tr><th>课程</th><th>学分</th><th>成绩</th><th>绩点</th><th>性质</th><th>学期</th></tr></thead><tbody>${tableRows.join("")}</tbody></table></div>`;
+    mobileList = `<div class="score-mobile-list">${mobileRows.join("")}</div>`;
+  } else {
+    table = emptyCard(state.filters.scores || state.scoresBandFilter ? "没有匹配的成绩" : "所选学期暂无成绩", state.filters.scores || state.scoresBandFilter ? "换一个课程名、课程号或清除分段筛选。" : "成绩以学校系统已发布的数据为准。", `<button class="button button-ghost" type="button" data-action="open-portal">打开培养板块</button>`);
+  }
   const meta = state.data.gpaMeta || {};
   const scope = meta.scope || "全部已查询学期累计";
   const termScope = meta.termCount ? `${scope}（${meta.populatedTermCount || 0} 个有成绩学期，共 ${meta.total || 0} 门成绩）` : scope;
@@ -7235,41 +10938,81 @@ function renderScores() {
     ? `<span class="gpa-coverage-warning">${escapeHtml(`${meta.failedTermCount} 个学期暂未读取，累计结果尚不完整`)}</span>` : "";
   const comparison = meta.reported && meta.reported !== "—" && meta.reported !== state.data.gpa
     ? `<span>原系统累计总绩点 ${escapeHtml(meta.reported)}</span>` : "";
-  return `<div>${renderPersonalQueryContext()}${sectionHeading("成绩", "") }<div class="panel"><div class="gpa-summary"><div><span>累计平均绩点</span><strong>${escapeHtml(state.data.gpa)}</strong></div><div class="gpa-coverage"><span>${escapeHtml(coverage)}</span><span>按已查询学期累计，不随查询学期切换变化</span>${comparison}${partial}</div></div><details class="gpa-details"><summary>计算规则</summary><p>${escapeHtml(gpaNote)}</p></details><div class="score-query-heading"><h3>学期成绩</h3><span>${escapeHtml(currentTermName(state.termCode))}</span></div><div class="toolbar"><input id="scoreFilter" data-filter="scores" value="${escapeHtml(state.filters.scores)}" placeholder="搜索课程名、课程号或类别" /><span class="muted">${rows.length} / ${state.data.scores.length} 条</span></div>${table}${mobileList}</div>${renderSectionUtilities(`<button class="button button-ghost" type="button" data-action="open-portal">原系统</button>`)}${renderNewScoreReminderModal()}${renderScoreDetailModal()}</div>`;
+  const distStrip = renderGpaDistributionStrip(allScores);
+  const filterInput = wrapSearchInputMarkup(`<input id="scoreFilter" data-filter="scores" value="${escapeHtml(state.filters.scores)}" placeholder="搜索课程名、课程号或类别" />`, Boolean(String(state.filters.scores || "").trim()));
+  return `<div>${renderPersonalQueryContext()}${sectionHeading("成绩", "") }<div class="panel"><div class="gpa-summary"><div><span>累计平均绩点</span><strong>${renderRollingNumberMarkup(state.data.gpa)}</strong></div><div class="gpa-coverage"><span>${escapeHtml(coverage)}</span><span>按已查询学期累计，不随查询学期切换变化</span>${comparison}${partial}</div></div><details class="gpa-details"><summary>计算规则</summary><p>${escapeHtml(gpaNote)}</p></details>${distStrip}<div class="score-query-heading"><h3>学期成绩</h3><span>${escapeHtml(currentTermName(state.termCode))}</span><span class="score-count-badge">${rows.length} / ${state.data.scores.length} 条</span></div><div class="toolbar">${filterInput}</div>${table}${mobileList}</div>${renderSectionUtilities(`<button class="button button-ghost" type="button" data-action="open-portal">原系统</button>`)}${renderNewScoreReminderModal()}${renderScoreDetailModal()}</div>`;
+}
+
+function examCountdownSplitFlap(row) {
+  const text = String(row?.countdown || "");
+  if (!text) return "";
+  const dayMatch = text.match(/(\d+)\s*天/);
+  if (dayMatch) return renderSplitFlapMarkup(dayMatch[1], "天");
+  const hourMatch = text.match(/(\d+)\s*小时/);
+  if (hourMatch) return renderSplitFlapMarkup(hourMatch[1], "时");
+  if (/今天/.test(text)) return renderSplitFlapMarkup("00", "天");
+  return "";
 }
 
 // 新的信息架构：考试页把下一场考试提升到首屏，历史考试默认折叠。
 // 保留原来的字段解析和考试状态，只改变呈现层。
 function renderExams() {
   const searching = Boolean(state.filters.exams.trim());
-  const rows = sortExamRows(filterRows(state.data.exams, ["name", "code", "date", "time", "place", "seat", "teacher", "type", "status"], state.filters.exams));
-  const upcomingRows = rows.filter((row) => !/已结束/.test(row.status));
-  const upcoming = searching ? null : upcomingRows[0];
-  const card = (row, priority = false) => `<article class="exam-card ${priority ? "exam-priority-card " : ""}${examStatusClass(row.status)}"><div class="exam-date-block"><strong>${escapeHtml(row.dateDay || "—")}</strong><span>${escapeHtml(row.dateMonth ? `${row.dateMonth}月` : "待定")}</span><em>${escapeHtml(row.weekday || "")}</em></div><div class="exam-card-body"><div class="exam-card-head"><div><h4>${escapeHtml(row.name)}</h4><p>${escapeHtml([row.code, row.teacher, row.type || "考试"].filter(Boolean).join(" · "))}</p></div><span class="exam-status-text">${escapeHtml(row.status || "待发布")}</span></div><div class="exam-facts"><div class="exam-fact"><span>时间</span><strong>${escapeHtml(row.start && row.end ? `${row.start}–${row.end}` : row.time || "时间待发布")}</strong>${row.session ? `<small>${escapeHtml(row.session)}</small>` : ""}</div><div class="exam-fact"><span>地点</span><strong>${escapeHtml(row.place || "地点待发布")}</strong></div><div class="exam-fact"><span>座位</span><strong>${escapeHtml(row.seat ? `${row.seat}号` : "座位待发布")}</strong></div><div class="exam-fact"><span>${/已结束/.test(row.status) ? "状态" : "提醒"}</span><strong>${escapeHtml(/已结束/.test(row.status) ? "已结束" : row.countdown || row.status || "待发布")}</strong></div></div></div></article>`;
+  const rows = sortExamRows(filterRows(state.data.exams, ["name", "code", "date", "time", "examSlot", "session", "place", "seat", "teacher", "type", "status"], state.filters.exams));
+  const scheduledUpcoming = rows.filter((row) => !row.unarranged && !/已结束/.test(row.status));
+  const unarrangedRows = rows.filter((row) => row.unarranged);
+  const upcoming = searching ? null : scheduledUpcoming[0];
+  const card = (row, priority = false) => {
+    const slot = row.examSlot || row.session || "";
+    if (row.unarranged) {
+      return `<article class="exam-card ${examStatusClass(row.status || "未排考")}"><div class="exam-date-block"><strong>待排</strong><span>未排考</span><em></em></div><div class="exam-card-body"><div class="exam-card-head"><div><h4>${escapeHtml(row.name)}</h4><p>${escapeHtml([row.code, row.teacher, row.type || "考试"].filter(Boolean).join(" · "))}</p></div><span class="exam-status-text">${escapeHtml(row.status || "未排考")}</span></div><div class="exam-facts"><div class="exam-fact"><span>状态</span><strong>暂未安排考试时间与考场</strong></div><div class="exam-fact"><span>提醒</span><strong>排考发布后将自动提醒</strong></div></div></div></article>`;
+    }
+    const flapMarkup = priority ? examCountdownSplitFlap(row) : "";
+    const countdownRaw = String(row.countdown || "");
+    const reminderMarkup = /已结束/.test(row.status)
+      ? escapeHtml("已结束")
+      : flapMarkup
+        ? (/今天/.test(countdownRaw)
+          ? `<span class="exam-countdown-inline">${flapMarkup}<span class="exam-countdown-prefix">今天考试</span></span>`
+          : `<span class="exam-countdown-inline"><span class="exam-countdown-prefix">距考试</span>${flapMarkup}</span>`)
+        : escapeHtml(row.countdown || row.status || "待发布");
+    return `<article class="exam-card ${priority ? "exam-priority-card " : ""}${examStatusClass(row.status)}"><div class="exam-date-block"><strong>${escapeHtml(row.dateDay || "—")}</strong><span>${escapeHtml(row.dateMonth ? `${row.dateMonth}月` : "待定")}</span><em>${escapeHtml(row.weekday || "")}</em></div><div class="exam-card-body"><div class="exam-card-head"><div><h4>${escapeHtml(row.name)}</h4><p>${escapeHtml([row.code, row.teacher, row.type || "考试"].filter(Boolean).join(" · "))}</p></div><span class="exam-status-text">${escapeHtml(row.status || "待发布")}</span></div><div class="exam-facts"><div class="exam-fact"><span>时间</span><strong>${escapeHtml(row.start && row.end ? `${row.start}–${row.end}` : row.time || "时间待发布")}</strong>${slot ? `<small>${escapeHtml(slot)}</small>` : ""}</div><div class="exam-fact"><span>地点</span><strong>${escapeHtml(row.place || "地点待发布")}</strong></div><div class="exam-fact"><span>座位</span><strong>${escapeHtml(row.seat ? `${row.seat}号` : "座位待发布")}</strong></div><div class="exam-fact"><span>${/已结束/.test(row.status) ? "状态" : "提醒"}</span><strong>${reminderMarkup}</strong></div></div></div></article>`;
+  };
   const nextMarkup = upcoming
     ? `<section class="exam-priority-section"><div class="overview-section-header"><h3>下一场考试</h3></div>${card(upcoming, true)}</section>` : "";
-  const later = upcoming ? upcomingRows.slice(1) : upcomingRows;
+  const later = upcoming ? scheduledUpcoming.slice(1) : scheduledUpcoming;
   const cards = later.length
     ? `<section class="exam-following-section"><div class="overview-section-header"><h3>${searching ? "匹配的考试" : "后续考试"}</h3></div><div class="exam-list">${later.map((row) => card(row)).join("")}</div></section>` : "";
-  const ended = rows.filter((row) => /已结束/.test(row.status));
+  const unarrangedMarkup = unarrangedRows.length
+    ? `<section class="exam-unarranged-section"><div class="overview-section-header"><h3>未排考考试</h3><span class="muted">${unarrangedRows.length} 门</span></div><div class="exam-list">${unarrangedRows.map((row) => card(row)).join("")}</div></section>` : "";
+  const ended = rows.filter((row) => !row.unarranged && /已结束/.test(row.status));
   const endedMarkup = ended.length
     ? `<details class="ended-exams"${state.examHistoryOpen || searching ? " open" : ""}><summary>已结束 · ${ended.length} 场</summary><div class="exam-list">${ended.map((row) => card(row)).join("")}</div></details>` : "";
-  const completed = !upcomingRows.length && ended.length && !searching
+  const completed = !scheduledUpcoming.length && !unarrangedRows.length && ended.length && !searching
     ? `<div class="exam-completed-summary"><strong>所选学期考试已结束</strong><span>共 ${ended.length} 场，可展开查看历史安排。</span></div>` : "";
   const empty = !rows.length ? emptyCard(searching ? "没有匹配的考试" : "暂无考试", searching ? "换一个课程名、日期或考场关键词。" : "所选学期没有已发布安排。", `<button class="button button-ghost" type="button" data-action="open-portal">原系统</button>`) : "";
-  return `<div>${renderPersonalQueryContext()}${sectionHeading("考试", "")}<div class="panel"><div class="toolbar"><input data-filter="exams" aria-label="搜索考试" value="${escapeHtml(state.filters.exams)}" placeholder="搜索课程、日期、考场或座位" /><span class="muted">${rows.length} / ${state.data.exams.length} 项</span></div>${nextMarkup}${cards}${completed}${endedMarkup}${empty}</div>${renderSectionUtilities(`<button class="button button-ghost" type="button" data-action="open-portal">原系统</button>`)}</div>`;
+  const examFilterInput = wrapSearchInputMarkup(`<input data-filter="exams" aria-label="搜索考试" value="${escapeHtml(state.filters.exams)}" placeholder="搜索课程、日期、考场或座位" />`, searching);
+  return `<div>${renderPersonalQueryContext()}${sectionHeading("考试", "")}<div class="panel"><div class="toolbar">${examFilterInput}<span class="muted">${rows.length} / ${state.data.exams.length} 项</span></div>${nextMarkup}${cards}${unarrangedMarkup}${completed}${endedMarkup}${empty}</div>${renderSectionUtilities(`<button class="button button-ghost" type="button" data-action="open-portal">原系统</button>`)}${renderNewExamReminderModal()}</div>`;
 }
 
 function parseDay(value) {
-  const text = String(value ?? "");
-  const namedDay = text.match(/(?:星期|周)(日|天|一|二|三|四|五|六|七|[0-7])/);
+  const raw = typeof value === "string" ? value : String(value ?? "");
+  if (!raw) return 0;
+  const hit = parseDayCache.get(raw);
+  if (hit !== undefined) return hit;
+  let result = 0;
+  const namedDay = raw.match(/(?:星期|周)(日|天|一|二|三|四|五|六|七|[0-7])/);
   if (namedDay) {
     const dayValue = namedDay[1];
-    if (/\d/.test(dayValue)) return Number(dayValue) === 0 ? 7 : Number(dayValue);
-    return { 一: 1, 二: 2, 三: 3, 四: 4, 五: 5, 六: 6, 日: 7, 天: 7, 七: 7 }[dayValue] || 0;
+    if (/\d/.test(dayValue)) result = Number(dayValue) === 0 ? 7 : Number(dayValue);
+    else result = { 一: 1, 二: 2, 三: 3, 四: 4, 五: 5, 六: 6, 日: 7, 天: 7, 七: 7 }[dayValue] || 0;
+  } else {
+    const digit = raw.trim().match(/^[1-7]$/);
+    result = digit ? Number(digit[0]) : 0;
   }
-  const digit = text.trim().match(/^[1-7]$/);
-  return digit ? Number(digit[0]) : 0;
+  if (parseDayCache.size >= 2048) parseDayCache.clear();
+  parseDayCache.set(raw, result);
+  return result;
 }
 
 function chineseSectionNumber(value) {
@@ -7282,40 +11025,85 @@ function chineseSectionNumber(value) {
 }
 
 function parseSectionRange(value) {
-  const text = String(value ?? "")
+  const raw = typeof value === "string" ? value : String(value ?? "");
+  if (!raw) return null;
+  const hit = parseSectionRangeCache.get(raw);
+  if (hit !== undefined) return hit;
+  const text = raw
     .replace(/[０-９]/g, (char) => String.fromCharCode(char.charCodeAt(0) - 0xfee0))
     .replace(/[－–—−]/g, "-")
     .trim();
-  if (!text) return null;
-  const sectionMatch = text.match(/第?\s*([0-9一二三四五六七八九十]+)\s*[-~至]\s*第?\s*([0-9一二三四五六七八九十]+)\s*节/) || text.match(/第?\s*([0-9一二三四五六七八九十]+)\s*节\s*(?:[-~至]\s*第?\s*([0-9一二三四五六七八九十]+)\s*节?)?/);
-  const plainMatch = sectionMatch || text.match(/^\s*第?\s*([0-9一二三四五六七八九十]+)\s*(?:[-~至]\s*第?\s*([0-9一二三四五六七八九十]+))?\s*节?\s*$/);
-  if (!plainMatch) return null;
-  const start = chineseSectionNumber(plainMatch[1]);
-  const end = chineseSectionNumber(plainMatch[2] || plainMatch[1]);
-  if (!start || !end) return null;
-  return { start: Math.min(start, end), end: Math.max(start, end) };
+  let result = null;
+  if (text) {
+    const sectionMatch = text.match(/第?\s*([0-9一二三四五六七八九十]+)\s*[-~至]\s*第?\s*([0-9一二三四五六七八九十]+)\s*节/) || text.match(/第?\s*([0-9一二三四五六七八九十]+)\s*节\s*(?:[-~至]\s*第?\s*([0-9一二三四五六七八九十]+)\s*节?)?/);
+    const plainMatch = sectionMatch || text.match(/^\s*第?\s*([0-9一二三四五六七八九十]+)\s*(?:[-~至]\s*第?\s*([0-9一二三四五六七八九十]+))?\s*节?\s*$/);
+    if (plainMatch) {
+      const start = chineseSectionNumber(plainMatch[1]);
+      const end = chineseSectionNumber(plainMatch[2] || plainMatch[1]);
+      if (start && end) result = Object.freeze({ start: Math.min(start, end), end: Math.max(start, end) });
+    }
+  }
+  if (parseSectionRangeCache.size >= 2048) parseSectionRangeCache.clear();
+  parseSectionRangeCache.set(raw, result);
+  return result;
 }
 
 function courseSectionRange(course) {
+  if (course && typeof course === "object") {
+    const cached = courseSectionRangeWeakCache.get(course);
+    if (cached
+      && cached.source === course.source
+      && cached.section === course.section
+      && cached.detail === course.detail
+      && cached.time === course.time
+      && cached.raw === course.raw) {
+      return cached.value;
+    }
+  }
   // Local Schedule 的 detail 是用户备注，不能沿用教务课程的“整段文本兜底
   // 解析”规则；否则备注“123”会被误认为第 123 节。自定义安排只允许
   // 明确的 section/time 字段参与节次识别。
+  let result = null;
   if (course?.source === "local") {
     const localCandidates = [course?.section, course?.time].filter((value) => hasDisplayValue(value));
-    const localParsed = localCandidates
-      .map((value) => ({ value, range: parseSectionRange(value) }))
-      .filter((item) => item.range);
-    return localParsed.find((item) => item.range.end > item.range.start)?.range || localParsed[0]?.range || null;
+    let firstRange = null;
+    for (let i = 0; i < localCandidates.length; i += 1) {
+      const range = parseSectionRange(localCandidates[i]);
+      if (!range) continue;
+      if (!firstRange) firstRange = range;
+      if (range.end > range.start) { result = range; break; }
+    }
+    if (!result) result = firstRange;
+  } else {
+    const candidates = [
+      course?.section,
+      course?.detail,
+      course?.time,
+      rawScheduleText(course?.raw),
+      ...scheduleDetailCandidates(course?.raw)
+    ];
+    let firstRange = null;
+    for (let i = 0; i < candidates.length; i += 1) {
+      const val = candidates[i];
+      if (!hasDisplayValue(val)) continue;
+      const range = parseSectionRange(val);
+      if (!range) continue;
+      if (!firstRange) firstRange = range;
+      if (range.end > range.start) { result = range; break; }
+    }
+    if (!result) result = firstRange;
   }
-  const candidates = [
-    course?.section,
-    course?.detail,
-    course?.time,
-    rawScheduleText(course?.raw),
-    ...scheduleDetailCandidates(course?.raw)
-  ].filter((value) => hasDisplayValue(value));
-  const parsed = candidates.map((value) => ({ value, range: parseSectionRange(value) })).filter((item) => item.range);
-  return parsed.find((item) => item.range.end > item.range.start)?.range || parsed[0]?.range || null;
+  if (course && typeof course === "object") {
+    courseSectionRangeWeakCache.set(course, {
+      source: course.source,
+      section: course.section,
+      detail: course.detail,
+      time: course.time,
+      raw: course.raw,
+      value: result
+    });
+  }
+  return result;
 }
 
 function courseSectionLabel(course) {
@@ -7325,9 +11113,15 @@ function courseSectionLabel(course) {
 }
 
 function extractClockText(value) {
-  const matches = String(value ?? "").match(/\d{1,2}:\d{2}/g) || [];
-  if (matches.length < 2) return "";
-  return `${matches[0]}-${matches[1]}`;
+  const raw = typeof value === "string" ? value : String(value ?? "");
+  if (!raw) return "";
+  const hit = extractClockTextCache.get(raw);
+  if (hit !== undefined) return hit;
+  const matches = raw.match(/\d{1,2}:\d{2}/g) || [];
+  const result = matches.length < 2 ? "" : `${matches[0]}-${matches[1]}`;
+  if (extractClockTextCache.size >= 2048) extractClockTextCache.clear();
+  extractClockTextCache.set(raw, result);
+  return result;
 }
 
 function courseRowsForScope(scope = "personal") {
@@ -7362,7 +11156,7 @@ function courseColorIdentity(course) {
   return knownCatalog ? `catalog:${knownCatalog}` : name ? `name:${name}` : `code:${String(original?.code || "course").trim().toLowerCase()}`;
 }
 
-function courseColorRgb(hue, saturation = .62, lightness = .52) {
+function courseColorRgb(hue, saturation = .66, lightness = .50) {
   const chroma = (1 - Math.abs(2 * lightness - 1)) * saturation;
   const sector = ((hue % 360) + 360) % 360 / 60;
   const x = chroma * (1 - Math.abs(sector % 2 - 1));
@@ -7382,32 +11176,56 @@ function courseColorFor(course) {
   const preferred = hash % 360;
   const used = [...assignments.values()].map((color) => color.hue);
   const distance = (hue) => used.length ? Math.min(...used.map((other) => Math.min(Math.abs(hue - other), 360 - Math.abs(hue - other)))) : 360;
-  const spacing = Math.min(30, 360 / (used.length + 1) * .55);
+  const spacing = Math.min(34, 360 / (used.length + 1) * .60);
   let hue = preferred, best = distance(hue);
   for (let step = 1; best < spacing && step < 720; step += 1) {
     const candidate = Math.round((preferred + step * 137.508) % 360 * 10) / 10;
     const gap = distance(candidate);
     if (gap > best) { hue = candidate; best = gap; }
   }
-  const color = { hue, rgb: courseColorRgb(hue), glow: courseColorRgb((hue + 24) % 360, .54, .58) };
+  const rgb = courseColorRgb(hue, .66, .50);
+  const glow = courseColorRgb((hue + 28) % 360, .58, .56);
+  const color = { hue, rgb, glow, style: `--card-tint-rgb:${rgb.join(",")};--card-glow-rgb:${glow.join(",")};` };
   assignments.set(key, color);
   return color;
 }
 
 function prepareCourseColors(rows) {
-  const courses = [...(state.data.courses || []), ...(state.data.scheduleDetail || []), ...(state.allDetail?.courses || []), ...(rows || [])];
+  const stateCourses = state.data.courses || [];
+  const stateDetails = state.data.scheduleDetail || [];
+  const allDetailCourses = state.allDetail?.courses || [];
+  const inputRows = rows || [];
+  if (prepareColorsMemo
+    && prepareColorsMemo.courseColors === state.courseColors
+    && prepareColorsMemo.assignmentsSize === state.courseColors.assignments.size
+    && shallowArrayMatches(stateCourses, prepareColorsMemo.stateCourses)
+    && shallowArrayMatches(stateDetails, prepareColorsMemo.stateDetails)
+    && shallowArrayMatches(allDetailCourses, prepareColorsMemo.allDetailCourses)
+    && shallowArrayMatches(inputRows, prepareColorsMemo.inputRows)) {
+    return;
+  }
   const catalogs = new Map();
-  courses.filter((course) => course && course.source !== "local").forEach((course) => {
-    const original = course.dayMoveOriginal || course;
-    const name = comparableCourseIdentity(original.name);
-    const catalog = String(original.catalogCode || "").trim().toLowerCase();
-    if (!name || !catalog) return;
-    if (!catalogs.has(name)) catalogs.set(name, new Set());
-    catalogs.get(name).add(catalog);
-  });
+  const collectCatalog = (list) => {
+    for (let i = 0; i < list.length; i += 1) {
+      const course = list[i];
+      if (!course || course.source === "local") continue;
+      const original = course.dayMoveOriginal || course;
+      const name = comparableCourseIdentity(original.name);
+      const catalog = String(original.catalogCode || "").trim().toLowerCase();
+      if (!name || !catalog) continue;
+      let set = catalogs.get(name);
+      if (!set) { set = new Set(); catalogs.set(name, set); }
+      set.add(catalog);
+    }
+  };
+  collectCatalog(stateCourses);
+  collectCatalog(stateDetails);
+  collectCatalog(allDetailCourses);
+  collectCatalog(inputRows);
+
   catalogs.forEach((codes, name) => {
     if (codes.size !== 1) { state.courseColors.catalogByName.delete(name); return; }
-    const catalog = [...codes][0];
+    const catalog = codes.values().next().value;
     state.courseColors.catalogByName.set(name, catalog);
     const assignments = state.courseColors.assignments;
     // A fuller API response can add the catalog number after a name-only row.
@@ -7416,8 +11234,31 @@ function prepareCourseColors(rows) {
       assignments.delete(`name:${name}`);
     }
   });
-  const byKey = new Map(courses.filter((course) => course && course.source !== "local").map((course) => [courseColorIdentity(course), course]));
-  [...byKey.keys()].sort().forEach((key) => courseColorFor(byKey.get(key)));
+  const byKey = new Map();
+  const collectByKey = (list) => {
+    for (let i = 0; i < list.length; i += 1) {
+      const course = list[i];
+      if (!course || course.source === "local") continue;
+      const key = courseColorIdentity(course);
+      if (!byKey.has(key)) byKey.set(key, course);
+    }
+  };
+  collectByKey(stateCourses);
+  collectByKey(stateDetails);
+  collectByKey(allDetailCourses);
+  collectByKey(inputRows);
+  const sortedKeys = [...byKey.keys()].sort();
+  for (let i = 0; i < sortedKeys.length; i += 1) {
+    courseColorFor(byKey.get(sortedKeys[i]));
+  }
+  prepareColorsMemo = {
+    courseColors: state.courseColors,
+    assignmentsSize: state.courseColors.assignments.size,
+    stateCourses: stateCourses.slice(),
+    stateDetails: stateDetails.slice(),
+    allDetailCourses: allDetailCourses.slice(),
+    inputRows: Array.isArray(inputRows) ? inputRows.slice() : [],
+  };
 }
 
 function courseGlassToneClass(course) {
@@ -7429,7 +11270,7 @@ function courseGlassToneClass(course) {
 
 function courseGlassToneStyle(course) {
   const color = courseColorFor(course);
-  return color ? `--card-tint-rgb:${color.rgb.join(",")};--card-glow-rgb:${color.glow.join(",")};` : "";
+  return color ? (color.style || `--card-tint-rgb:${color.rgb.join(",")};--card-glow-rgb:${color.glow.join(",")};`) : "";
 }
 
 function localScheduleFilterText(row) {
@@ -7449,13 +11290,37 @@ function localScheduleActionButtons(item) {
   return `<div class="local-item-actions"><button class="button button-ghost button-small" type="button" data-action="edit-local-schedule" data-local-schedule-id="${id}">编辑</button><button class="button button-ghost button-small" type="button" data-action="copy-local-schedule" data-local-schedule-id="${id}">复制</button>${item.enabled ? `<button class="button button-soft button-small" type="button" data-action="toggle-local-schedule" data-local-schedule-id="${id}">停用</button>` : `<button class="button button-soft button-small" type="button" data-action="toggle-local-schedule" data-local-schedule-id="${id}">启用</button>`}<button class="button button-danger button-small" type="button" data-action="delete-local-schedule" data-local-schedule-id="${id}">删除</button></div>`;
 }
 
+let renderLocalScheduleRecordsMemo = null;
 function renderLocalScheduleRecords(items = localScheduleItemsForTerm(state.termCode, true)) {
-  const rows = (items || []).map((item) => {
+  const list = Array.isArray(items) ? items : [];
+  const firstWeekStart = state.calendar?.firstWeekStart || "";
+  if (renderLocalScheduleRecordsMemo
+    && renderLocalScheduleRecordsMemo.firstWeekStart === firstWeekStart
+    && localItemsMatchSignature(list, renderLocalScheduleRecordsMemo.sig)
+    && list.every((item, idx) => {
+      const snap = renderLocalScheduleRecordsMemo.meta[idx];
+      return snap && item.title === snap.title && item.location === snap.location
+        && item.teacher === snap.teacher && item.note === snap.note
+        && item.colorKey === snap.colorKey && item.course === snap.course && item.event === snap.event;
+    })) {
+    return renderLocalScheduleRecordsMemo.html;
+  }
+  const rows = list.map((item) => {
     const display = localScheduleItemDisplayText(item);
     const disabled = item.enabled ? "" : " is-disabled";
-    return `<article class="local-schedule-record local-schedule-color-${escapeHtml(item.colorKey || "blue")}${disabled}"><button class="local-record-main" type="button" data-action="show-local-schedule" data-course-source="local" data-local-schedule-id="${escapeHtml(item.id)}"><div class="local-record-head"><strong>${escapeHtml(item.title || "未命名安排")}</strong>${localScheduleSourceBadge(item)}${!item.enabled ? `<span class="tag">已停用</span>` : ""}</div><span>${escapeHtml(display.schedule || "时间待设置")}</span><small>${escapeHtml([item.location, item.teacher, item.note].filter(Boolean).join(" · ") || "没有补充信息")}</small></button>${localScheduleActionButtons(item)}</article>`;
+    return `<article class="local-schedule-record local-schedule-color-${escapeHtml(item.colorKey || "blue")}${disabled}" data-local-schedule-row="${escapeHtml(item.id)}"><button class="local-record-main" type="button" data-action="show-local-schedule" data-course-source="local" data-local-schedule-id="${escapeHtml(item.id)}"><div class="local-record-head"><strong>${escapeHtml(item.title || "未命名安排")}</strong>${localScheduleSourceBadge(item)}${!item.enabled ? `<span class="tag">已停用</span>` : ""}</div><span>${escapeHtml(display.schedule || "时间待设置")}</span><small>${escapeHtml([item.location, item.teacher, item.note].filter(Boolean).join(" · ") || "没有补充信息")}</small></button>${localScheduleActionButtons(item)}</article>`;
   }).join("");
-  return rows ? `<div class="local-schedule-records">${rows}</div>` : `<div class="local-schedule-empty"><strong>本学期还没有自定义安排</strong><span>可以添加一门重复课程或一次性日程。</span></div>`;
+  const html = rows ? `<div class="local-schedule-records">${rows}</div>` : `<div class="local-schedule-empty"><strong>本学期还没有自定义安排</strong><span>可以添加一门重复课程或一次性日程。</span></div>`;
+  renderLocalScheduleRecordsMemo = {
+    firstWeekStart,
+    sig: captureLocalItemsSignature(list),
+    meta: list.map((item) => ({
+      title: item.title, location: item.location, teacher: item.teacher, note: item.note,
+      colorKey: item.colorKey, course: item.course, event: item.event
+    })),
+    html
+  };
+  return html;
 }
 
 function localScheduleTermOptionsMarkup(selected = state.termCode) {
@@ -7504,7 +11369,7 @@ function localScheduleEditorMarkup() {
       : "";
   const courseForm = `<div class="local-editor-section"><h4>上课时间</h4>${weekContext}<div class="local-form-grid"><label class="local-form-field local-form-wide"><span>课程名称 <em>*</em></span><input id="localTitle" value="${escapeHtml(draft.title)}" placeholder="例如：自动控制补课" /></label><label class="local-form-field"><span>学期 <em>*</em></span><select id="localTermCode">${termOptions}</select></label><label class="local-form-field"><span>星期 <em>*</em></span><select id="localWeekday"><option value="">请选择星期</option>${["周日", "周一", "周二", "周三", "周四", "周五", "周六"].map((name, index) => `<option value="${index}" ${course.weekdayIndex === index ? "selected" : ""}>${name}</option>`).join("")}</select></label><label class="local-form-field"><span>开始节次 <em>*</em></span><select id="localStartSection">${localScheduleSectionOptions(course.startSection, "请选择")}</select></label><label class="local-form-field"><span>结束节次 <em>*</em></span><select id="localEndSection">${localScheduleSectionOptions(course.endSection, "请选择", course.startSection)}</select></label></div><div class="local-week-builder"><strong>上课周次 <em>*</em></strong><div class="local-week-range"><label>起始周<input id="localWeekStart" type="number" min="1" max="60" value="${escapeHtml(minWeek)}" placeholder="例如 ${todayInfo.week || 8}" /></label><label>结束周<input id="localWeekEnd" type="number" min="1" max="60" value="${escapeHtml(maxWeek)}" placeholder="临时课与起始周相同" /></label><label>重复<select id="localWeekRepeat"><option value="every" ${repeatValue === "every" ? "selected" : ""}>每周</option><option value="odd" ${repeatValue === "odd" ? "selected" : ""}>单周</option><option value="even" ${repeatValue === "even" ? "selected" : ""}>双周</option><option value="custom" ${repeatValue === "custom" ? "selected" : ""}>自定义周次</option></select></label></div><details class="local-custom-weeks" ${repeatValue === "custom" ? "open" : ""}><summary>自定义周次（可选）</summary><div class="local-week-options">${weekCheckboxes}</div></details></div></div><div class="local-editor-section"><h4>课程信息</h4><div class="local-form-grid"><label class="local-form-field"><span>教师</span><input id="localTeacher" value="${escapeHtml(draft.teacher)}" placeholder="可选" /></label><label class="local-form-field"><span>地点</span><input id="localLocation" value="${escapeHtml(draft.location)}" placeholder="可选" /></label><label class="local-form-field"><span>开始时间</span><input id="localStartTime" type="time" value="${escapeHtml(course.startTime || "")}" /></label><label class="local-form-field"><span>结束时间</span><input id="localEndTime" type="time" value="${escapeHtml(course.endTime || "")}" /></label><label class="local-form-field local-form-wide"><span>备注</span><textarea id="localNote" rows="3" placeholder="可选">${escapeHtml(draft.note)}</textarea></label></div></div>`;
   const eventForm = `<div class="local-editor-section"><h4>日程信息</h4><div class="local-form-grid"><label class="local-form-field local-form-wide"><span>标题 <em>*</em></span><input id="localTitle" value="${escapeHtml(draft.title)}" placeholder="例如：摄影社例会" /></label><label class="local-form-field"><span>学期 <em>*</em></span><select id="localTermCode">${termOptions}</select></label><label class="local-form-field"><span>日期 <em>*</em></span><input id="localEventDate" type="date" value="${escapeHtml(event.date || "")}" /></label><label class="local-form-check local-form-wide"><input id="localEventAllDay" type="checkbox" ${event.allDay ? "checked" : ""} /><span>全天日程（不参与时间冲突判断）</span></label><label class="local-form-field"><span>开始时间</span><input id="localStartTime" type="time" value="${escapeHtml(event.startTime || "")}" /></label><label class="local-form-field"><span>结束时间</span><input id="localEndTime" type="time" value="${escapeHtml(event.endTime || "")}" /></label><label class="local-form-field"><span>开始节次（可选）</span><select id="localStartSection">${localScheduleSectionOptions(event.startSection, "未指定")}</select></label><label class="local-form-field"><span>结束节次（可选）</span><select id="localEndSection">${localScheduleSectionOptions(event.endSection, "未指定", event.startSection)}</select></label><label class="local-form-field"><span>地点</span><input id="localLocation" value="${escapeHtml(draft.location)}" placeholder="可选" /></label><label class="local-form-field"><span>备注</span><textarea id="localNote" rows="3" placeholder="可选">${escapeHtml(draft.note)}</textarea></label><p class="local-form-help local-form-wide">一次性日程会按日期显示，即使尚未设置教学周。</p></div></div>`;
-  return `<div class="modal-backdrop" role="presentation"><section class="detail-modal local-editor-modal" role="dialog" aria-modal="true" aria-label="${type === "event" ? "编辑本地日程" : "编辑本地课程"}"><div class="detail-modal-head"><div><p class="eyebrow">LOCAL SCHEDULE</p><h3>${draft.id && state.localSchedule.editingId ? "编辑安排" : "添加安排"}</h3><p class="muted">内容只保存在本机，不会写入教务系统或上传到服务器。</p></div><button class="button button-ghost detail-modal-close" type="button" data-action="close-local-editor">关闭</button></div><div class="local-editor-tabs"><button class="button button-small ${type === "course" ? "button-primary" : "button-ghost"}" type="button" data-action="local-editor-type" data-local-type="course">课程</button><button class="button button-small ${type === "event" ? "button-primary" : "button-ghost"}" type="button" data-action="local-editor-type" data-local-type="event">日程</button></div>${type === "course" ? courseForm : eventForm}<div class="local-editor-section"><h4>颜色</h4><div class="local-color-options">${colorOptions}</div></div>${state.localSchedule.editorError ? `<p class="local-form-error" role="alert">${escapeHtml(state.localSchedule.editorError)}</p>` : ""}<div class="schedule-export-actions"><button class="button button-ghost" type="button" data-action="close-local-editor">取消</button><button class="button button-primary" type="button" data-action="save-local-schedule">保存安排</button></div></section></div>`;
+  return `<div class="modal-backdrop" role="presentation"><section class="detail-modal local-editor-modal" role="dialog" aria-modal="true" aria-label="${type === "event" ? "编辑本地日程" : "编辑本地课程"}">${SHEET_HANDLE_MARKUP}<div class="detail-modal-head"><div><p class="eyebrow">LOCAL SCHEDULE</p><h3>${draft.id && state.localSchedule.editingId ? "编辑安排" : "添加安排"}</h3><p class="muted">内容只保存在本机，不会写入教务系统或上传到服务器。</p></div><button class="button button-ghost detail-modal-close" type="button" data-action="close-local-editor">关闭</button></div><div class="local-editor-tabs kokonut-segmented" data-seg-key="local-editor-type" role="tablist" aria-label="安排类型"><button class="button button-small ${type === "course" ? "button-primary is-active" : "button-ghost"}" type="button" role="tab" aria-selected="${type === "course"}" data-action="local-editor-type" data-local-type="course">课程</button><button class="button button-small ${type === "event" ? "button-primary is-active" : "button-ghost"}" type="button" role="tab" aria-selected="${type === "event"}" data-action="local-editor-type" data-local-type="event">日程</button></div>${type === "course" ? courseForm : eventForm}<div class="local-editor-section"><h4>颜色</h4><div class="local-color-options">${colorOptions}</div></div>${state.localSchedule.editorError ? `<p class="local-form-error" role="alert">${escapeHtml(state.localSchedule.editorError)}</p>` : ""}<div class="schedule-export-actions"><button class="button button-ghost" type="button" data-action="close-local-editor">取消</button><button class="button button-primary save-button particle-save-btn" type="button" data-action="save-local-schedule" data-save-state="idle">保存安排</button></div></section></div>`;
 }
 
 function localScheduleManagerMarkup() {
@@ -7513,7 +11378,7 @@ function localScheduleManagerMarkup() {
   const filter = state.localSchedule.filter || "all";
   const items = allItems.filter((item) => filter === "all" || filter === item.type || (filter === "disabled" && !item.enabled));
   const hidden = (state.localSchedule.hiddenSchoolEntries || []).filter((entry) => !entry.termCode || entry.termCode === state.termCode);
-  return `<div class="modal-backdrop" role="presentation"><section class="detail-modal local-manager-modal" role="dialog" aria-modal="true" aria-label="管理自定义安排"><div class="detail-modal-head"><div><p class="eyebrow">LOCAL SCHEDULE</p><h3>管理自定义安排</h3><p class="muted">当前查询学期 · ${allItems.filter((item) => item.enabled).length} 项启用安排；学校课程仍保存在教务数据层。</p></div><button class="button button-ghost detail-modal-close" type="button" data-action="close-local-manager">关闭</button></div><div class="local-manager-toolbar"><select id="localManagerFilter"><option value="all" ${filter === "all" ? "selected" : ""}>全部本地安排</option><option value="course" ${filter === "course" ? "selected" : ""}>自定义课程</option><option value="event" ${filter === "event" ? "selected" : ""}>自定义日程</option><option value="disabled" ${filter === "disabled" ? "selected" : ""}>已停用</option></select><button class="button button-primary button-small" type="button" data-action="open-local-editor">+ 添加安排</button></div>${renderLocalScheduleRecords(items)}<section class="local-hidden-school-section"><div class="local-manager-section-head"><strong>本地隐藏的教务排课</strong><span>${hidden.length} 条</span></div>${hidden.length ? hidden.map((entry) => `<div class="local-hidden-school-row"><div><strong>${escapeHtml(entry.label || "教务排课")}</strong><small>只在本地组合课表中隐藏，不会修改教务系统</small></div><button class="button button-ghost button-small" type="button" data-action="restore-hidden-school" data-hidden-school-key="${escapeHtml(entry.key)}" data-hidden-school-term="${escapeHtml(entry.termCode || "")}">恢复显示</button></div>`).join("") : `<p class="muted">没有本地隐藏的教务排课。</p>`}</section><div class="local-manager-danger"><button class="button button-danger" type="button" data-action="clear-local-schedule">清除全部自定义安排</button><small>只删除你手动创建的数据，不影响教务系统课程。</small></div></section></div>`;
+  return `<div class="modal-backdrop" role="presentation"><section class="detail-modal local-manager-modal" role="dialog" aria-modal="true" aria-label="管理自定义安排">${SHEET_HANDLE_MARKUP}<div class="detail-modal-head"><div><p class="eyebrow">LOCAL SCHEDULE</p><h3>管理自定义安排</h3><p class="muted">当前查询学期 · ${allItems.filter((item) => item.enabled).length} 项启用安排；学校课程仍保存在教务数据层。</p></div><button class="button button-ghost detail-modal-close" type="button" data-action="close-local-manager">关闭</button></div><div class="local-manager-toolbar"><select id="localManagerFilter"><option value="all" ${filter === "all" ? "selected" : ""}>全部本地安排</option><option value="course" ${filter === "course" ? "selected" : ""}>自定义课程</option><option value="event" ${filter === "event" ? "selected" : ""}>自定义日程</option><option value="disabled" ${filter === "disabled" ? "selected" : ""}>已停用</option></select><button class="button button-primary button-small" type="button" data-action="open-local-editor">+ 添加安排</button></div>${renderLocalScheduleRecords(items)}<section class="local-hidden-school-section"><div class="local-manager-section-head"><strong>本地隐藏的教务排课</strong><span>${hidden.length} 条</span></div>${hidden.length ? hidden.map((entry) => `<div class="local-hidden-school-row"><div><strong>${escapeHtml(entry.label || "教务排课")}</strong><small>只在本地组合课表中隐藏，不会修改教务系统</small></div><button class="button button-ghost button-small" type="button" data-action="restore-hidden-school" data-hidden-school-key="${escapeHtml(entry.key)}" data-hidden-school-term="${escapeHtml(entry.termCode || "")}">恢复显示</button></div>`).join("") : `<p class="muted">没有本地隐藏的教务排课。</p>`}</section><div class="local-manager-danger"><button class="button button-danger" type="button" data-action="clear-local-schedule">清除全部自定义安排</button><small>只删除你手动创建的数据，不影响教务系统课程。</small></div></section></div>`;
 }
 
 function localScheduleConflictMarkup() {
@@ -7536,9 +11401,45 @@ function localScheduleConflictMarkup() {
     ? `${possible.length ? `另有 ${possible.length} 项可能重叠，但不会显示为确定冲突。` : ""} 默认不会自动隐藏任何课程；“仅保留新安排”只针对确定冲突。`
     : `有 ${possible.length} 项安排可能重叠，但缺少教学周、结束时间或其他信息，无法确认。可以直接保存，不会隐藏任何课程。`;
   const actions = confirmed.length
-    ? `<div class="local-conflict-actions"><button class="button button-ghost" type="button" data-action="resolve-local-conflict" data-conflict-choice="existing">保留现有安排</button><button class="button button-primary" type="button" data-action="resolve-local-conflict" data-conflict-choice="both">同时保留</button><button class="button button-soft" type="button" data-action="resolve-local-conflict" data-conflict-choice="new">仅保留新安排<br /><small>仅隐藏确定冲突的教务课程</small></button></div>`
-    : `<div class="local-conflict-actions"><button class="button button-primary" type="button" data-action="resolve-local-conflict" data-conflict-choice="both">仍然保存</button></div>`;
-  return `<div class="modal-backdrop" role="presentation"><section class="detail-modal local-conflict-modal" role="dialog" aria-modal="true" aria-label="${confirmed.length ? "发现时间冲突" : "时间信息不足"}"><div class="detail-modal-head"><div><p class="eyebrow">SCHEDULE CONFLICT</p><h3>${heading}</h3><p class="muted">你添加的安排：${escapeHtml(candidate.title)} · ${escapeHtml(candidateText)}</p></div><button class="button button-ghost detail-modal-close" type="button" data-action="close-local-conflict">关闭</button></div><div class="local-conflict-list">${list}</div><div class="local-conflict-choice"><strong>如何处理？</strong><p>${summary}</p>${actions}</div></section></div>`;
+    ? `<div class="local-conflict-actions"><button class="button button-ghost" type="button" data-action="resolve-local-conflict" data-conflict-choice="existing">保留现有安排</button><button class="button button-primary save-button particle-save-btn" type="button" data-action="resolve-local-conflict" data-conflict-choice="both" data-save-state="idle">同时保留</button><button class="button button-soft save-button particle-save-btn" type="button" data-action="resolve-local-conflict" data-conflict-choice="new" data-save-state="idle">仅保留新安排<br /><small>仅隐藏确定冲突的教务课程</small></button></div>`
+    : `<div class="local-conflict-actions"><button class="button button-primary save-button particle-save-btn" type="button" data-action="resolve-local-conflict" data-conflict-choice="both" data-save-state="idle">仍然保存</button></div>`;
+  return `<div class="modal-backdrop" role="presentation"><section class="detail-modal local-conflict-modal" role="dialog" aria-modal="true" aria-label="${confirmed.length ? "发现时间冲突" : "时间信息不足"}">${SHEET_HANDLE_MARKUP}<div class="detail-modal-head"><div><p class="eyebrow">SCHEDULE CONFLICT</p><h3>${heading}</h3><p class="muted">你添加的安排：${escapeHtml(candidate.title)} · ${escapeHtml(candidateText)}</p></div><button class="button button-ghost detail-modal-close" type="button" data-action="close-local-conflict">关闭</button></div><div class="local-conflict-list">${list}</div><div class="local-conflict-choice"><strong>如何处理？</strong><p>${summary}</p>${actions}</div></section></div>`;
+}
+
+function openConfirmDialog(options = {}) {
+  state.confirmDialog = {
+    title: String(options.title || "确认操作"),
+    message: String(options.message || ""),
+    confirmLabel: String(options.confirmLabel || "滑动确认删除"),
+    confirmingLabel: String(options.confirmingLabel || "正在处理…"),
+    doneLabel: String(options.doneLabel || "已完成"),
+    cancelLabel: String(options.cancelLabel || "取消"),
+    tone: String(options.tone || "danger"),
+    onConfirm: typeof options.onConfirm === "function" ? options.onConfirm : null
+  };
+  render();
+}
+
+function cancelConfirmDialog() {
+  if (!state.confirmDialog) return;
+  state.confirmDialog = null;
+  render();
+}
+
+async function acceptConfirmDialog() {
+  const dialog = state.confirmDialog;
+  if (!dialog) return;
+  state.confirmDialog = null;
+  render();
+  if (typeof dialog.onConfirm === "function") {
+    await dialog.onConfirm();
+  }
+}
+
+function renderConfirmDialogModal() {
+  const dialog = state.confirmDialog;
+  if (!dialog) return "";
+  return `<div class="modal-backdrop" role="presentation" data-confirm-modal="1"><section class="detail-modal confirm-dialog-modal" role="alertdialog" aria-modal="true" aria-label="${escapeHtml(dialog.title)}">${SHEET_HANDLE_MARKUP}<div class="confirm-dialog-head"><span class="confirm-dialog-icon" aria-hidden="true"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 6h18"/><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6"/><path d="M8 6V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/><line x1="10" y1="11" x2="10" y2="17"/><line x1="14" y1="11" x2="14" y2="17"/></svg></span><div class="confirm-dialog-copy"><h3>${escapeHtml(dialog.title)}</h3>${dialog.message ? `<p>${escapeHtml(dialog.message)}</p>` : ""}</div></div><div class="confirm-dialog-actions is-slide-confirm"><div class="slide-to-confirm" data-slide-confirm="1" role="slider" tabindex="0" aria-label="${escapeHtml(dialog.confirmLabel)}" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" style="--slide-progress: 0; --slide-x: 0px;"><div class="slide-confirm-fill" aria-hidden="true"></div><span class="slide-confirm-label" data-slide-label>${escapeHtml(dialog.confirmLabel)}</span><span class="slide-confirm-status" data-slide-status aria-live="polite"></span><button class="slide-confirm-thumb" type="button" data-slide-thumb aria-hidden="true" tabindex="-1"><svg class="slide-thumb-arrows" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="m9 6 6 6-6 6"/><path d="m14 6 6 6-6 6" opacity="0.45"/></svg><svg class="slide-thumb-check" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M5 13l4 4L19 7"/></svg></button></div><button class="button button-ghost confirm-dialog-cancel" type="button" data-action="cancel-confirm-dialog">${escapeHtml(dialog.cancelLabel)}</button></div></section></div>`;
 }
 
 function localScheduleModalMarkup() {
@@ -7559,12 +11460,17 @@ function hasActiveModalState() {
     || state.localSchedule.dayMovesOpen
     || state.localSchedule.conflict
     || state.campus.promptOpen
+    || state.moocAuth?.modalOpen
+    || state.notificationModalOpen
+    || state.confirmDialog
   );
 }
 
 function clearActiveModalState() {
   sportProjectRequestSequence += 1;
   state.webvpnTool.open = false;
+  state.notificationModalOpen = false;
+  state.confirmDialog = null;
   state.scheduleExport = null;
   clearLocalScheduleTransfer();
   state.selectedCourse = null;
@@ -7580,12 +11486,101 @@ function clearActiveModalState() {
   state.localSchedule.draft = null;
   state.localSchedule.editorError = "";
   state.campus.promptOpen = false;
+  if (state.moocAuth) {
+    state.moocAuth.modalOpen = false;
+    state.moocAuth.error = "";
+  }
   clearCourseTransferModal();
 }
 
+function getLocalConflictContext(rows) {
+  const campusCode = state.campus?.code || "";
+  const firstWeekStart = state.calendar?.firstWeekStart || "";
+  if (Array.isArray(rows)) {
+    const cached = localConflictMapWeakCache.get(rows);
+    if (cached
+      && cached.campusCode === campusCode
+      && cached.firstWeekStart === firstWeekStart
+      && shallowArrayMatches(rows, cached.snapshot)) {
+      return cached;
+    }
+  }
+  const dayBuckets = [[], [], [], [], [], [], []];
+  const rowSet = new Set();
+  const conflictSet = new Set();
+  const list = Array.isArray(rows) ? rows : [];
+  for (let i = 0; i < list.length; i += 1) {
+    const item = list[i];
+    if (!item || typeof item !== "object") continue;
+    rowSet.add(item);
+    const isEvent = scheduleItemIsEvent(item);
+    if (isEvent && item.localAllDay) continue;
+    if (isEvent) {
+      const clock = localScheduleClockRange(item);
+      if (!clock.hasStart && !scheduleItemSectionRange(item)) continue;
+      const date = scheduleItemDate(item);
+      if (!date) continue;
+      dayBuckets[date.getDay()].push(item);
+    } else {
+      const day = courseDayIndex(item);
+      if (day < 0 || day > 6) continue;
+      const weeks = courseWeekNumbers(item);
+      if (!weeks.size) continue;
+      dayBuckets[day].push(item);
+    }
+  }
+  for (let day = 0; day < 7; day += 1) {
+    const bucket = dayBuckets[day];
+    for (let i = 0; i < bucket.length; i += 1) {
+      const left = bucket[i];
+      for (let j = i + 1; j < bucket.length; j += 1) {
+        const right = bucket[j];
+        if (conflictSet.has(left) && conflictSet.has(right)) continue;
+        if (!scheduleItemIsEvent(left) && !scheduleItemIsEvent(right) && !weekMasksOverlap(left, right)) continue;
+        if (compareScheduleItemsOverlap(left, right).status === SCHEDULE_COLLISION_STATUS.CONFIRMED) {
+          conflictSet.add(left);
+          conflictSet.add(right);
+        }
+      }
+    }
+  }
+  const ctx = {
+    campusCode,
+    firstWeekStart,
+    snapshot: list.slice(),
+    dayBuckets,
+    rowSet,
+    conflictSet
+  };
+  if (Array.isArray(rows)) localConflictMapWeakCache.set(rows, ctx);
+  return ctx;
+}
+
 function localScheduleRowHasConflict(row, rows = mergedPersonalScheduleRows()) {
-  return rows.some((candidate) => candidate !== row
-    && compareScheduleItemsOverlap(row, candidate).status === SCHEDULE_COLLISION_STATUS.CONFIRMED);
+  if (!row || !Array.isArray(rows) || !rows.length) return false;
+  const ctx = getLocalConflictContext(rows);
+  if (ctx.rowSet.has(row)) return ctx.conflictSet.has(row);
+  const isEvent = scheduleItemIsEvent(row);
+  if (isEvent && row.localAllDay) return false;
+  let day = -1;
+  if (isEvent) {
+    const clock = localScheduleClockRange(row);
+    if (!clock.hasStart && !scheduleItemSectionRange(row)) return false;
+    const date = scheduleItemDate(row);
+    if (!date) return false;
+    day = date.getDay();
+  } else {
+    day = courseDayIndex(row);
+    if (day < 0 || day > 6 || !courseWeekNumbers(row).size) return false;
+  }
+  const bucket = ctx.dayBuckets[day];
+  for (let i = 0; i < bucket.length; i += 1) {
+    const candidate = bucket[i];
+    if (candidate === row) continue;
+    if (!isEvent && !scheduleItemIsEvent(candidate) && !weekMasksOverlap(row, candidate)) continue;
+    if (compareScheduleItemsOverlap(row, candidate).status === SCHEDULE_COLLISION_STATUS.CONFIRMED) return true;
+  }
+  return false;
 }
 
 function renderDailyScheduleWithLocalOverlay(rows, scope = "personal") {
@@ -7601,7 +11596,7 @@ function renderDailyScheduleWithLocalOverlay(rows, scope = "personal") {
     const info = academicDayInfo(date);
     const courses = filterCoursesForDate(rows, date);
     const period = index === 0 ? "今天" : "明天";
-    const weekText = info.week ? `第${info.week}周` : "教学周未设置";
+    const weekText = info.week ? `第 ${info.week} 周` : "教学周未设置";
     const courseMarkup = courses.length
       ? courses.map((course) => {
         const sectionText = [courseSectionLabel(course) === "节次待识别" ? "" : courseSectionLabel(course), courseClockText(course)].filter(Boolean).join(" · ") || (course.localAllDay ? "全天" : "时间待识别");
@@ -7642,9 +11637,126 @@ function renderOverviewPriority(next) {
   const isActive = next.state === "active";
   const isEvent = course?.source === "local" && course?.localType === "event";
   const stateLabel = isActive ? (isEvent ? "正在进行" : "正在上课") : next.state === "started" ? "已开始" : isEvent ? "下一项安排" : "下一节课";
-  const stateMeta = isActive ? `已开始 ${overviewDurationText(next.elapsed)}` : next.until !== undefined ? `还有 ${overviewDurationText(next.until)}` : "时间已到";
+  const statusDetailMarkup = isActive && Number.isFinite(next.elapsed)
+    ? `<span class="overview-priority-countdown"><span class="overview-priority-prefix">已开始</span>${renderDurationSplitFlap(next.elapsed)}</span>`
+    : next.until !== undefined && Number.isFinite(next.until)
+      ? `<span class="overview-priority-countdown"><span class="overview-priority-prefix">还有</span>${renderDurationSplitFlap(next.until)}</span>`
+      : `<span>时间已到</span>`;
   const badge = (isEvent || course?.source === "local" ? localScheduleSourceBadge(course) : "") + dayMoveBadge(course);
-  return `<button class="overview-priority-main ${isActive ? "is-active" : ""} ${isEvent ? "local-priority" : ""}" ${courseActionAttributes(course, "personal")} aria-label="查看${escapeHtml(course?.name || "当前安排")}详情"><div class="overview-priority-time"><strong>${escapeHtml(range.startText || (course?.localAllDay ? "全天" : overviewCourseTime(course)))}</strong><span>${escapeHtml(range.endText ? `至 ${range.endText}` : overviewCourseMeta(course))}</span></div><div class="overview-priority-copy"><strong>${escapeHtml(course?.name || "未命名安排")} ${badge}</strong><span>${escapeHtml(overviewCoursePlace(course))}</span><small>${escapeHtml(overviewCourseMeta(course))}</small></div><div class="overview-priority-status"><strong>${escapeHtml(stateLabel)}</strong><span>${escapeHtml(stateMeta)}</span></div></button>`;
+  return `<button class="overview-priority-main ${isActive ? "is-active" : ""} ${isEvent ? "local-priority" : ""}" ${courseActionAttributes(course, "personal")} aria-label="查看${escapeHtml(course?.name || "当前安排")}详情"><div class="overview-priority-time"><strong>${escapeHtml(range.startText || (course?.localAllDay ? "全天" : overviewCourseTime(course)))}</strong><span>${escapeHtml(range.endText ? `至 ${range.endText}` : overviewCourseMeta(course))}</span></div><div class="overview-priority-copy"><strong>${escapeHtml(course?.name || "未命名安排")} ${badge}</strong><span>${escapeHtml(overviewCoursePlace(course))}</span><small>${escapeHtml(overviewCourseMeta(course, { includeEndTime: !range.endText }))}</small></div><div class="overview-priority-status"><strong>${escapeHtml(stateLabel)}</strong>${statusDetailMarkup}</div></button>`;
+}
+
+let renderNotificationsPass = false;
+let renderNotificationsSnapshot = null;
+
+function collectUrgentNotifications(nowMs = Date.now()) {
+  if (renderNotificationsPass && renderNotificationsSnapshot && arguments.length === 0) {
+    return renderNotificationsSnapshot;
+  }
+  const items = [];
+  const tasks = moocClassifyAndSortTasks(state.mooc?.tasks || [], nowMs);
+  for (let i = 0; i < tasks.length; i += 1) {
+    const t = tasks[i];
+    if (!["todo", "peer-review"].includes(t.statusKey)) continue;
+    const within48h = t.activeDeadline && Number(t.activeDeadline) > nowMs && (Number(t.activeDeadline) - nowMs) <= MOOC_REMIND_2D_WINDOW_MS;
+    if (!t.urgent && !within48h) continue;
+    const remainingMs = t.activeDeadline ? Number(t.activeDeadline) - nowMs : 0;
+    const isWithin24h = remainingMs > 0 && remainingMs <= MOOC_REMIND_1D_WINDOW_MS;
+    const countdownLabel = t.countdownText || (isWithin24h ? "不足 24 小时" : "48 小时内");
+    const urgencyTone = isWithin24h ? "danger" : "warning";
+    const subtitle = t.courseName || (t.statusKey === "peer-review" ? "作业互评" : "慕课待办");
+    items.push({
+      id: `mooc-${t.tid}`,
+      kind: "mooc",
+      sourceLabel: "慕课",
+      title: t.title || "慕课待办",
+      subtitle,
+      countdownLabel,
+      urgencyTone,
+      meta: [t.courseName, countdownLabel].filter(Boolean).join(" · "),
+      badge: countdownLabel,
+      action: "view-mooc"
+    });
+  }
+  const todayStart = localDateOnly(new Date(nowMs)).getTime();
+  const exams = sortExamRows((state.data?.exams || []).filter((exam) => !exam.unarranged && !/已结束/.test(exam.status)));
+  for (let i = 0; i < exams.length; i += 1) {
+    const exam = exams[i];
+    const parsed = parseExamDate(exam.date);
+    if (!parsed) continue;
+    const days = Math.round((parsed.timestamp - todayStart) / 86400000);
+    if (days >= 0 && days <= 7) {
+      const countdownLabel = days === 0 ? "今日考试" : `${days} 天后`;
+      const urgencyTone = days === 0 ? "danger" : days <= 3 ? "warning" : "info";
+      const subtitle = [exam.date, exam.start && exam.end ? `${exam.start}–${exam.end}` : exam.time, exam.place, exam.seat ? `${exam.seat}号` : ""].filter(Boolean).join(" · ") || "考试安排";
+      items.push({
+        id: `exam-${exam.code || exam.name}-${exam.date}`,
+        kind: "exam",
+        sourceLabel: "考试",
+        title: exam.name || "近期考试",
+        subtitle,
+        countdownLabel,
+        urgencyTone,
+        meta: subtitle,
+        badge: countdownLabel,
+        action: "view-exams"
+      });
+    }
+  }
+  const scoreRem = currentScoreReminder();
+  const scoreRows = scoreRem?.rows || [];
+  for (let i = 0; i < scoreRows.length; i += 1) {
+    const row = scoreRows[i];
+    const subtitle = [row.score ? `成绩 ${row.score}` : "", row.credit ? `${row.credit} 学分` : ""].filter(Boolean).join(" · ") || "最新出分";
+    items.push({
+      id: `score-${row.detailId || row.name || i}`,
+      kind: "score",
+      sourceLabel: "成绩",
+      title: row.name || "课程成绩",
+      subtitle,
+      countdownLabel: "新出分",
+      urgencyTone: "success",
+      meta: subtitle,
+      badge: "新出分",
+      action: "view-scores"
+    });
+  }
+  if (renderNotificationsPass && arguments.length === 0) {
+    renderNotificationsSnapshot = items;
+  }
+  return items;
+}
+
+function renderOverviewNotificationStack(items = collectUrgentNotifications()) {
+  if (!items.length) return "";
+  const isSingle = items.length === 1;
+  const expanded = !isSingle && Boolean(state.overviewNotificationsExpanded);
+  const visible = items.slice(0, 5);
+  const cardInner = (item) => `<div class="notification-stack-copy"><div class="notif-eyebrow"><span class="notif-source-tag is-${escapeHtml(item.kind || "info")}">${escapeHtml(item.sourceLabel || "提醒")}</span>${item.subtitle ? `<span class="notif-subtitle">${escapeHtml(item.subtitle)}</span>` : ""}</div><strong>${escapeHtml(item.title)}</strong></div><div class="notif-card-right"><span class="notif-time-pill is-${escapeHtml(item.urgencyTone || "info")}">${escapeHtml(item.countdownLabel || item.badge || "")}</span><span class="notif-chevron" aria-hidden="true">›</span></div>`;
+  const cards = visible.map((item, idx) => {
+    if (isSingle || expanded) {
+      return `<button type="button" class="notification-stack-card${isSingle ? " is-single" : ""}" style="--stack-index: ${idx}" data-stack-hidden="${idx >= 3 ? "1" : "0"}" data-action="${escapeHtml(item.action)}">${cardInner(item)}</button>`;
+    }
+    return `<div class="notification-stack-card" style="--stack-index: ${idx}" data-stack-hidden="${idx >= 3 ? "1" : "0"}">${cardInner(item)}</div>`;
+  }).join("");
+  const headAction = isSingle
+    ? ""
+    : `<button class="button button-link" type="button" data-action="toggle-notification-stack">${expanded ? "收起堆叠" : "展开全部"}</button>`;
+  const stackAttrs = isSingle
+    ? `class="notification-stack is-single"`
+    : expanded
+      ? `class="notification-stack is-expanded"`
+      : `class="notification-stack" data-action="toggle-notification-stack" role="button" tabindex="0" aria-expanded="false" aria-label="待办提醒堆叠"`;
+  return `<section class="overview-section notification-stack-section"><div class="notification-stack-head"><h3>待办提醒（${items.length}）</h3>${headAction}</div><div ${stackAttrs}>${cards}</div></section>`;
+}
+
+function renderNotificationModal() {
+  if (!state.notificationModalOpen) return "";
+  const items = collectUrgentNotifications();
+  const rows = items.length
+    ? items.map((item) => `<button type="button" class="notification-center-row" data-action="${escapeHtml(item.action)}"><div class="notification-stack-copy"><div class="notif-eyebrow"><span class="notif-source-tag is-${escapeHtml(item.kind || "info")}">${escapeHtml(item.sourceLabel || "提醒")}</span>${item.subtitle ? `<span class="notif-subtitle">${escapeHtml(item.subtitle)}</span>` : ""}</div><strong>${escapeHtml(item.title)}</strong></div><div class="notif-card-right"><span class="notif-time-pill is-${escapeHtml(item.urgencyTone || "info")}">${escapeHtml(item.countdownLabel || item.badge || "")}</span><span class="notif-chevron" aria-hidden="true">›</span></div></button>`).join("")
+    : `<div class="schedule-note">近期 48 小时内暂无紧急慕课待办、7 天内无即将进行的考试，也没有未读新成绩。</div>`;
+  return `<div class="modal-backdrop" role="presentation" data-notification-modal="1"><section class="detail-modal notification-center-modal" role="dialog" aria-modal="true" aria-label="通知提醒中心">${SHEET_HANDLE_MARKUP}<div class="detail-modal-head"><div><p class="eyebrow">NOTIFICATIONS</p><h3>通知提醒</h3><p class="muted">${items.length ? `共 ${items.length} 项待关注提醒` : "当前全部事项正常"}</p></div><button class="button button-ghost detail-modal-close" type="button" data-action="close-notification-modal">关闭</button></div><div class="new-score-reminder-list notification-center-list">${rows}</div></section></div>`;
 }
 
 function overviewCourseStatus(course, date = new Date()) {
@@ -7675,14 +11787,43 @@ function renderOverview() {
       const conflict = localScheduleRowHasConflict(course, scheduleRows);
       const startTime = range.startText || (course.localAllDay ? "全天" : overviewCourseTime(course));
       const endTime = range.endText || "";
-      return `<button class="overview-timeline-row ${courseGlassToneClass(course)} ${active ? "is-active" : ""} is-${status.kind} ${isNext ? "is-next" : ""} ${course.source === "local" ? `local-overview-row local-schedule-color-${escapeHtml(course.localColorKey || "blue")}` : ""}" ${courseActionAttributes(course, "personal")} style="${courseGlassToneStyle(course)}"><span class="overview-timeline-time"><b>${escapeHtml(startTime)}</b>${endTime ? `<small>至 ${escapeHtml(endTime)}</small>` : ""}</span><span class="overview-timeline-marker" aria-hidden="true"></span><span class="overview-timeline-card"><span class="overview-timeline-copy"><strong>${escapeHtml(course.name || "未命名安排")} ${badge}${conflict ? `<em class="overview-conflict-mark">⚠ 冲突</em>` : ""}</strong><span>${escapeHtml(overviewCoursePlace(course))}</span><small class="overview-timeline-footer"><span>${escapeHtml(overviewCourseMeta(course))}</span><em class="overview-timeline-status">${escapeHtml(status.label)}</em></small></span><span class="overview-timeline-arrow" aria-hidden="true">›</span></span></button>`;
+      let liveProgressMarkup = "";
+      if (active && range.hasRange && range.end > range.start) {
+        const nowMins = now.getHours() * 60 + now.getMinutes() + now.getSeconds() / 60;
+        const ratio = Math.max(0, Math.min(1, (nowMins - range.start) / (range.end - range.start)));
+        liveProgressMarkup = `<div class="overview-live-progress" style="--live-progress: ${ratio.toFixed(4)}" data-start-min="${range.start}" data-end-min="${range.end}" aria-label="课程进行 ${Math.round(ratio * 100)}%"><div class="overview-live-progress-fill"></div><span class="overview-live-progress-dot"></span></div>`;
+      }
+      return `<button class="overview-timeline-row ${courseGlassToneClass(course)} ${active ? "is-active" : ""} is-${status.kind} ${isNext ? "is-next" : ""} ${course.source === "local" ? `local-overview-row local-schedule-color-${escapeHtml(course.localColorKey || "blue")}` : ""}" ${courseActionAttributes(course, "personal")} style="${courseGlassToneStyle(course)}"><span class="overview-timeline-time"><b>${escapeHtml(startTime)}</b>${endTime ? `<small>至 ${escapeHtml(endTime)}</small>` : ""}</span><span class="overview-timeline-marker" aria-hidden="true"></span><span class="overview-timeline-card"><span class="overview-timeline-copy"><strong>${escapeHtml(course.name || "未命名安排")} ${badge}${conflict ? `<em class="overview-conflict-mark">⚠ 冲突</em>` : ""}</strong><span>${escapeHtml(overviewCoursePlace(course))}</span><small class="overview-timeline-footer"><span>${escapeHtml(overviewCourseMeta(course, { includeEndTime: !endTime }))}</span><em class="overview-timeline-status">${escapeHtml(status.label)}</em></small>${liveProgressMarkup}</span><span class="overview-timeline-arrow" aria-hidden="true">›</span></span></button>`;
     }).join("")}</div>`
     : dateLabel.weekNumber === null
       ? `<div class="overview-today-unknown">设置第一周日期后，这里会按教学周显示重复课程；本地一次性日程不受影响。</div>`
       : `<div class="overview-empty">今天没有安排。<button class="button button-link" type="button" data-action="view-personal">查看完整课表</button></div>`;
   const exams = sortExamRows(state.data.exams.filter((exam) => !/已结束/.test(exam.status))).slice(0, 3);
+  const todayStartMs = localDateOnly(now).getTime();
   const examMarkup = exams.length
-    ? `<div class="overview-list">${exams.map((exam) => `<div class="overview-list-row"><span class="overview-list-date">${escapeHtml(exam.date || "—")}</span><span class="overview-list-copy"><strong>${escapeHtml(exam.name)}</strong><span>${escapeHtml([exam.time, exam.place, exam.seat ? `${exam.seat}号` : ""].filter(Boolean).join(" · ") || "信息待发布")}</span></span><span class="overview-list-status">${escapeHtml(exam.countdown)}</span></div>`).join("")}</div>`
+    ? `<div class="overview-list">${exams.map((exam) => {
+      const parsed = exam.date ? parseExamDate(exam.date) : null;
+      const days = parsed ? Math.round((parsed.timestamp - todayStartMs) / 86400000) : null;
+      const tone = exam.unarranged
+        ? ""
+        : days === 0 || (days !== null && days <= 1)
+          ? "danger"
+          : (days !== null && days <= 3) || /今天/.test(String(exam.countdown || ""))
+            ? "warning"
+            : "";
+      const weekdayShort = String(exam.weekday || "").replace(/^星期/, "周");
+      const tile = exam.unarranged
+        ? renderOverviewDateTile({ day: "待排", month: "未排考" })
+        : renderOverviewDateTile({
+          day: exam.dateDay || (parsed ? String(parsed.day) : "—"),
+          month: exam.dateMonth ? `${exam.dateMonth}月` : (parsed ? `${parsed.month}月` : "待定"),
+          sub: weekdayShort,
+          tone
+        });
+      const detailMeta = [exam.start && exam.end ? `${exam.start}–${exam.end}` : exam.time, exam.place, exam.seat ? `${exam.seat}号` : ""].filter(Boolean).join(" · ") || "信息待发布";
+      const countdownText = exam.unarranged ? "未排考" : String(exam.countdown || exam.status || "待考").replace(/^距考试\s*/, "剩 ");
+      return `<button class="overview-list-row overview-exam-row" type="button" data-action="view-exams">${tile}<span class="overview-list-copy"><strong>${escapeHtml(exam.name)}</strong><span>${escapeHtml(detailMeta)}</span></span><span class="overview-status-pill${tone ? ` is-${tone}` : ""}">${escapeHtml(countdownText)}</span></button>`;
+    }).join("")}</div>`
     : `<div class="overview-empty">暂无近期考试</div>`;
   const scoreMarkup = state.data.scores.length
     ? `<div class="overview-list">${state.data.scores.slice(0, 3).map((score) => `<div class="overview-score-row"><strong>${escapeHtml(score.name)}</strong><span class="${scoreSemanticClass(score)}">${escapeHtml(score.score || "—")}</span></div>`).join("")}</div>`
@@ -7692,7 +11833,10 @@ function renderOverview() {
   const weekContext = dateLabel.weekNumber === null
     ? `<span class="overview-week-context">教学周未设置 <button class="button button-link" type="button" data-action="view-settings">设置 →</button></span>`
     : `<span class="overview-week-context">${escapeHtml(dateLabel.week)}</span>`;
-  return `<div class="overview-page">${renderPersonalQueryContext()}${sectionHeading("总览", "") }${renderNativeCampusCodeHint()}<header class="overview-date"><div class="overview-date-main"><strong>${escapeHtml(dateLabel.date)}</strong><span>${escapeHtml(dateLabel.weekday)}</span></div>${weekContext}</header><section class="overview-section overview-priority-section"><div class="overview-section-header"><h3>当前安排</h3><button class="button button-link" type="button" data-action="view-personal">查看课表</button></div>${renderOverviewPriority(next)}</section><section class="overview-section overview-today-section"><div class="overview-section-header"><h3>今日时间线</h3><button class="button button-link" type="button" data-action="view-personal">完整课表</button></div>${todayMarkup}</section><div class="overview-columns"><section class="overview-section"><div class="overview-section-header"><h3>近期考试</h3><button class="button button-link" type="button" data-action="view-exams">查看全部</button></div>${examMarkup}</section><section class="overview-section"><div class="overview-section-header"><h3>最新成绩</h3><button class="button button-link" type="button" data-action="view-scores">查看全部</button></div>${scoreMarkup}</section></div>${cacheNote}${localNote}</div>${renderCourseDetailModal()}`;
+  const todaySection = (todayRows.length > 0 || dateLabel.weekNumber === null)
+    ? `<section class="overview-section overview-today-section"><div class="overview-section-header"><h3>今日时间线</h3><button class="button button-link" type="button" data-action="view-personal">完整课表</button></div>${todayMarkup}</section>`
+    : "";
+  return `<div class="overview-page">${renderPersonalQueryContext()}${sectionHeading("总览", "") }${renderNativeCampusCodeHint()}<header class="overview-date"><div class="overview-date-main"><strong>${escapeHtml(dateLabel.date)}</strong><span>${escapeHtml(dateLabel.weekday)}</span></div>${weekContext}</header>${renderOverviewNotificationStack()}<section class="overview-section overview-priority-section"><div class="overview-section-header"><h3>当前安排</h3><button class="button button-link" type="button" data-action="view-personal">查看课表</button></div>${renderOverviewPriority(next)}</section>${todaySection}<div class="overview-columns"><section class="overview-section"><div class="overview-section-header"><h3>近期考试</h3><button class="button button-link" type="button" data-action="view-exams">查看全部</button></div>${examMarkup}</section><section class="overview-section"><div class="overview-section-header"><h3>最新成绩</h3><button class="button button-link" type="button" data-action="view-scores">查看全部</button></div>${scoreMarkup}</section></div>${renderMoocOverviewSection()}${cacheNote}${localNote}</div>${renderCourseDetailModal()}${renderMoocReminderModal()}${renderMoocAccountModal()}`;
 }
 
 function courseDetailPriorityMarkup(time, schedule, place, teacher) {
@@ -7712,7 +11856,7 @@ function renderLocalScheduleDetailModal(row, { beforeGrid = "" } = {}) {
   if (item.credit) attributes.push(["学分", item.credit]);
   if (item.requirement) attributes.push(["课程性质", item.requirement]);
   if (item.assessment) attributes.push(["考核方式", item.assessment]);
-  return `<div class="modal-backdrop" role="presentation"><section class="detail-modal local-detail-modal course-detail-modal" role="dialog" aria-modal="true" aria-label="自定义安排详情"><div class="detail-modal-head"><div><h3>${escapeHtml(item.title || "未命名安排")}</h3><p>${localScheduleSourceBadge(item)} ${item.enabled ? "仅保存在本机" : "已停用"}</p></div><button class="button button-ghost detail-modal-close" type="button" data-action="close-course">关闭</button></div>${beforeGrid}${courseDetailPriorityMarkup(time, schedule, item.location, item.teacher)}${attributes.length ? `<div class="detail-grid course-detail-attributes">${attributes.map(([label, value]) => `<div><span>${escapeHtml(label)}</span><strong>${escapeHtml(value)}</strong></div>`).join("")}</div>` : ""}${item.note ? `<div class="detail-copy"><span>备注</span><p>${escapeHtml(item.note)}</p></div>` : ""}<div class="local-detail-actions"><button class="button button-primary" type="button" data-action="edit-local-schedule" data-local-schedule-id="${escapeHtml(item.id)}">编辑</button><button class="button button-ghost" type="button" data-action="copy-local-schedule" data-local-schedule-id="${escapeHtml(item.id)}">复制</button><button class="button button-danger" type="button" data-action="delete-local-schedule" data-local-schedule-id="${escapeHtml(item.id)}">删除</button></div></section></div>`;
+  return `<div class="modal-backdrop" role="presentation"><section class="detail-modal local-detail-modal course-detail-modal" role="dialog" aria-modal="true" aria-label="自定义安排详情">${SHEET_HANDLE_MARKUP}<div class="detail-modal-head"><div><h3>${escapeHtml(item.title || "未命名安排")}</h3><p>${localScheduleSourceBadge(item)} ${item.enabled ? "仅保存在本机" : "已停用"}</p></div><button class="button button-ghost detail-modal-close" type="button" data-action="close-course">关闭</button></div>${beforeGrid}${courseDetailPriorityMarkup(time, schedule, item.location, item.teacher)}${attributes.length ? `<div class="detail-grid course-detail-attributes">${attributes.map(([label, value]) => `<div><span>${escapeHtml(label)}</span><strong>${escapeHtml(value)}</strong></div>`).join("")}</div>` : ""}${item.note ? `<div class="detail-copy"><span>备注</span><p>${escapeHtml(item.note)}</p></div>` : ""}<div class="local-detail-actions"><button class="button button-primary" type="button" data-action="edit-local-schedule" data-local-schedule-id="${escapeHtml(item.id)}">编辑</button><button class="button button-ghost" type="button" data-action="copy-local-schedule" data-local-schedule-id="${escapeHtml(item.id)}">复制</button><button class="button button-danger" type="button" data-action="delete-local-schedule" data-local-schedule-id="${escapeHtml(item.id)}">删除</button></div></section></div>`;
 }
 
 function renderCourseDetailWithLocalOverlay(course = state.selectedCourse, { beforeGrid = "" } = {}) {
@@ -7733,7 +11877,7 @@ function renderCourseDetailWithLocalOverlay(course = state.selectedCourse, { bef
   const sportDetails = sport
     ? `<div class="course-included-panel sport-project-panel"><div class="sport-project-head"><span>原系统体育课“列表”</span>${sportEntries.length ? `<em>${escapeHtml(`${sportEntries.length} 个项目/教学班`)}</em>` : ""}</div>${course.sportProjectLoading ? `<p class="sport-project-status">正在读取原系统弹窗中的项目名称、教师和排课信息…</p>` : ""}${course.sportProjectError ? `<p class="sport-project-status sport-project-error">${escapeHtml(course.sportProjectError)}</p>` : ""}${sportEntries.length ? `<ul>${sportEntries.map((entry) => { const entryPlace = courseLocationText(entry, true); return `<li><strong>${escapeHtml(entry.project || entry.name || entry.text || "体育课程")}</strong><span>${escapeHtml([entry.name !== entry.project && entry.name ? `课程：${entry.name}` : "", entry.catalogCode && `课程号 ${entry.catalogCode}`, entry.teachingCode && `教学班 ${entry.teachingCode}`, entry.weeks, entry.weekday, entry.section, entry.teacher && `教师：${entry.teacher}`, entryPlace && `地点：${entryPlace}`].filter(Boolean).join(" ｜ "))}</span></li>`; }).join("")}</ul>` : ""}<small>点击体育课程名称后读取原系统项目列表；原系统没有提供的字段会自动留空。</small></div>`
     : "";
-  return `<div class="modal-backdrop" role="presentation"><section class="detail-modal course-detail-modal" role="dialog" aria-modal="true" aria-label="课程详情"><div class="detail-modal-head"><div><p class="eyebrow">COURSE DETAIL</p><h3>${escapeHtml(course.name || "未命名课程")}</h3></div><button class="button button-ghost detail-modal-close" type="button" data-action="close-course">关闭</button></div>${beforeGrid}${courseDetailPriorityMarkup(courseClockText(course), [course.weeks, course.weekday, courseSectionLabel(course)].filter(Boolean).join(" · "), coursePlaceText, course.teacher)}<div class="detail-grid course-detail-attributes"><div class="course-detail-code"><span>课程号 / 教学班号</span><strong>${escapeHtml(course.code || "—")}</strong></div>${catalogField}${requirementField}${assessmentField}<div><span>学分</span><strong>${escapeHtml(course.credit || "—")}</strong></div>${categoryField}</div>${sportDetails}${course.detail || course.time ? `<details class="course-detail-source"><summary>原系统时间地点</summary><p>${escapeHtml(course.detail || course.time)}</p></details>` : ""}${rawText ? `<details class="raw-details"><summary>查看原始字段</summary><pre>${escapeHtml(rawText)}</pre></details>` : ""}</section></div>`;
+  return `<div class="modal-backdrop" role="presentation"><section class="detail-modal course-detail-modal" role="dialog" aria-modal="true" aria-label="课程详情">${SHEET_HANDLE_MARKUP}<div class="detail-modal-head"><div><p class="eyebrow">COURSE DETAIL</p><h3>${escapeHtml(course.name || "未命名课程")}</h3></div><button class="button button-ghost detail-modal-close" type="button" data-action="close-course">关闭</button></div>${beforeGrid}${courseDetailPriorityMarkup(courseClockText(course), [course.weeks, course.weekday, courseSectionLabel(course)].filter(Boolean).join(" · "), coursePlaceText, course.teacher)}<div class="detail-grid course-detail-attributes"><div class="course-detail-code"><span>课程号 / 教学班号</span><strong>${escapeHtml(course.code || "—")}</strong></div>${catalogField}${requirementField}${assessmentField}<div><span>学分</span><strong>${escapeHtml(course.credit || "—")}</strong></div>${categoryField}</div>${sportDetails}${course.detail || course.time ? `<details class="course-detail-source"><summary>原系统时间地点</summary><p>${escapeHtml(course.detail || course.time)}</p></details>` : ""}${rawText ? `<details class="raw-details"><summary>查看原始字段</summary><pre>${escapeHtml(rawText)}</pre></details>` : ""}</section></div>`;
 }
 
 function compactTermName(value) {
@@ -7748,12 +11892,12 @@ function compactTermName(value) {
 }
 
 function scheduleGridDensity() {
-  return readStoredSetting("zhizhang.scheduleDensity") === "overview" ? "overview" : "readable";
+  return readStoredSetting("zhizhang.scheduleDensity") === "readable" ? "readable" : "overview";
 }
 
 function scheduleDensityControls() {
   const density = scheduleGridDensity();
-  return `<div class="schedule-density-controls" role="group" aria-label="周表显示模式">${[["overview", "整周概览"], ["readable", "清晰大字"]].map(([value, label]) => `<button class="button button-small ${density === value ? "button-primary" : "button-ghost"}" type="button" data-action="schedule-density" data-density="${value}" aria-pressed="${density === value}">${label}</button>`).join("")}<small>${density === "overview" ? "概览显示课程和地点，点击查看教师等详情" : "左右滑动查看各天，点击课程查看详情"}</small></div>`;
+  return `<div class="schedule-density-controls" role="group" aria-label="周表显示模式"><div class="schedule-density-tabs kokonut-segmented" data-seg-key="schedule-density">${[["overview", "整周概览"], ["readable", "清晰大字"]].map(([value, label]) => `<button class="button button-small ${density === value ? "button-primary is-active" : "button-ghost"}" type="button" data-action="schedule-density" data-density="${value}" aria-pressed="${density === value}">${label}</button>`).join("")}</div><small>${density === "overview" ? "概览显示课程和地点，点击查看教师等详情" : "左右滑动查看各天，点击课程查看详情"}</small></div>`;
 }
 
 function movedCourseAttributes(course) {
@@ -7772,17 +11916,43 @@ function dayMoveDetail(course) {
 function personalScheduleActions(rows = mergedPersonalScheduleRows()) {
   const sourceText = state.data.scheduleSource || "尚未读取";
   const counts = `教务课程 ${state.data.courses.length} 门 · 自定义 ${localScheduleItemsForTerm(state.termCode, true).length} 项 · 当前排课 ${rows.length} 条`;
-  return `<div class="schedule-primary-actions" aria-label="课表操作"><button class="button button-primary" type="button" data-action="open-local-editor">+ 添加</button><details class="schedule-tools"${state.personalUi.toolsOpen ? " open" : ""}><summary class="button button-ghost">课表工具</summary><div class="schedule-tools-body"><div class="schedule-tools-panel"><div class="schedule-tool-info"><strong>数据来源：${escapeHtml(sourceText)}</strong><span>${escapeHtml(counts)}</span></div>${state.scheduleDisplay.personal === "week" ? `<div class="schedule-tool-display">${scheduleDensityControls()}</div>` : ""}<button class="button button-ghost" type="button" data-action="open-day-moves">调休 / 整天调课${dayMovesForTerm().length ? `（${dayMovesForTerm().length}）` : ""}</button><button class="button button-ghost" type="button" data-action="open-local-manager">管理自定义安排</button>${scheduleExportButtons("personal")}${localScheduleTransferActions()}</div></div></details><details class="personal-search"${state.personalUi.searchOpen || state.filters.personal ? " open" : ""}><summary class="button button-ghost">${state.filters.personal ? "搜索中" : "搜索"}</summary><div class="personal-search-panel"><input data-filter="personal" aria-label="搜索课表" value="${escapeHtml(state.filters.personal)}" placeholder="搜索课程、教师、地点或周次" />${state.filters.personal ? `<button class="button button-ghost button-small" type="button" data-action="clear-personal-filter">清除</button>` : ""}</div></details></div>`;
+  const personalSearchInput = wrapSearchInputMarkup(`<input data-filter="personal" aria-label="搜索课表" value="${escapeHtml(state.filters.personal)}" placeholder="搜索课程、教师、地点或周次" />`, Boolean(String(state.filters.personal || "").trim()));
+  return `<div class="schedule-primary-actions" aria-label="课表操作"><button class="button button-primary" type="button" data-action="open-local-editor">+ 添加</button><details class="schedule-tools"${state.personalUi.toolsOpen ? " open" : ""}><summary class="button button-ghost">课表工具</summary><div class="schedule-tools-body"><div class="schedule-tools-panel"><div class="schedule-tool-info"><strong>数据来源：${escapeHtml(sourceText)}</strong><span>${escapeHtml(counts)}</span></div>${state.scheduleDisplay.personal === "week" ? `<div class="schedule-tool-display">${scheduleDensityControls()}</div>` : ""}<button class="button button-ghost" type="button" data-action="open-day-moves">调休 / 整天调课${dayMovesForTerm().length ? `（${dayMovesForTerm().length}）` : ""}</button><button class="button button-ghost" type="button" data-action="open-local-manager">管理自定义安排</button>${scheduleExportButtons("personal")}${localScheduleTransferActions()}</div></div></details><details class="personal-search"${state.personalUi.searchOpen || state.filters.personal ? " open" : ""}><summary class="button button-ghost">${state.filters.personal ? "搜索中" : "搜索"}</summary><div class="personal-search-panel">${personalSearchInput}${state.filters.personal ? `<button class="button button-ghost button-small" type="button" data-action="clear-personal-filter">清除</button>` : ""}</div></details></div>`;
+}
+
+function renderPersonalWeekUptimeWave(rows = []) {
+  const counts = new Array(21).fill(0);
+  const list = Array.isArray(rows) ? rows : [];
+  for (let i = 0; i < list.length; i += 1) {
+    const weeks = courseWeekNumbers(list[i]);
+    if (!weeks.size) continue;
+    weeks.forEach((w) => {
+      if (w >= 1 && w <= 20) counts[w] += 1;
+    });
+  }
+  const maxCount = Math.max(1, ...counts.slice(1));
+  const currentWeek = currentAcademicWeekNumber();
+  const selectedWeek = Number(scheduleWeekValue("personal"));
+  const bars = [];
+  for (let w = 1; w <= 20; w += 1) {
+    const count = counts[w];
+    const density = count > 0 ? Math.max(0.18, count / maxCount) : 0.08;
+    const isCurrent = currentWeek === w;
+    const isSelected = Number.isInteger(selectedWeek) && selectedWeek === w;
+    bars.push(`<button type="button" class="uptime-bar${isCurrent ? " is-current" : ""}${isSelected ? " is-selected" : ""}" data-action="select-personal-week" data-week="${w}" data-week-count="${count}" style="--bar-density: ${density.toFixed(3)}; --wave-scale: 1" aria-label="第${w}周，${count} 门次安排" aria-pressed="${isSelected}"></button>`);
+  }
+  return `<div class="schedule-uptime-wave" role="group" aria-label="1-20周课程密度概览">${bars.join("")}<span class="uptime-wave-tooltip" hidden aria-hidden="true"></span></div>`;
 }
 
 function renderPersonalScheduleToolbar(rows) {
   const mode = state.scheduleDisplay.personal === "week" ? "week" : "days";
-  return `<div class="personal-controls"><div class="personal-view-toolbar">${renderScheduleDisplayControls()}${mode === "week" ? renderScheduleWeekControls(rows, "personal", { compact: true }) : ""}</div>${personalScheduleActions(rows)}</div>`;
+  const wave = mode === "week" ? renderPersonalWeekUptimeWave(rows) : "";
+  return `<div class="personal-controls"><div class="personal-view-toolbar">${renderScheduleDisplayControls()}${mode === "week" ? renderScheduleWeekControls(rows, "personal", { compact: true }) : ""}</div>${wave}${personalScheduleActions(rows)}</div>`;
 }
 
 function renderCampusPromptModal() {
   if (!state.campus.promptOpen || state.campus.code) return "";
-  return `<div class="modal-backdrop" role="presentation"><section class="detail-modal campus-setting-modal" role="dialog" aria-modal="true" aria-label="设置默认校区"><div class="detail-modal-head"><div><p class="eyebrow">CAMPUS &amp; CLASS TIME</p><h3>请先选择默认校区</h3><p class="muted">教务系统有时只返回节次。选择校区后，课表才能准确判断上课、下课和“今天已结束”。</p></div><button class="button button-ghost detail-modal-close" type="button" data-action="dismiss-campus-prompt">稍后设置</button></div><label class="settings-field"><span>默认校区</span><select id="campusPromptSelect"><option value="">请选择</option><option value="nanhu">南湖校区</option><option value="hunnan">浑南校区</option></select><small>课程地点如果明确写了“南湖”或“浑南”，会自动优先使用该校区时间。</small></label><div class="settings-actions"><button class="button button-primary" type="button" data-action="save-campus-prompt">保存并查看课表</button></div></section></div>`;
+  return `<div class="modal-backdrop" role="presentation"><section class="detail-modal campus-setting-modal" role="dialog" aria-modal="true" aria-label="设置默认校区">${SHEET_HANDLE_MARKUP}<div class="detail-modal-head"><div><p class="eyebrow">CAMPUS &amp; CLASS TIME</p><h3>请先选择默认校区</h3><p class="muted">教务系统有时只返回节次。选择校区后，课表才能准确判断上课、下课和“今天已结束”。</p></div><button class="button button-ghost detail-modal-close" type="button" data-action="dismiss-campus-prompt">稍后设置</button></div><label class="settings-field"><span>默认校区</span><select id="campusPromptSelect"><option value="">请选择</option><option value="nanhu">南湖校区</option><option value="hunnan">浑南校区</option></select><small>课程地点如果明确写了“南湖”或“浑南”，会自动优先使用该校区时间。</small></label><div class="settings-actions"><button class="button button-primary save-button particle-save-btn" type="button" data-action="save-campus-prompt" data-save-state="idle">保存并查看课表</button></div></section></div>`;
 }
 
 function prepareCampusPromptForPersonalView(nextView, previousView = state.view) {
@@ -7794,12 +11964,16 @@ function renderPersonalWithLocalOverlay() {
   const schoolCourses = filterRows(state.data.courses || [], filterKeys, state.filters.personal);
   const mergedRows = mergedPersonalScheduleRows(state.data.courses || []);
   const scheduleRows = filterRows(mergedRows, filterKeys, state.filters.personal);
-  const localItems = localScheduleItemsForTerm(state.termCode, true).filter((item) => !state.filters.personal || localScheduleFilterText(localScheduleItemToCourseRow(item)).toLowerCase().includes(state.filters.personal.toLowerCase()));
-  const localCount = localScheduleItemsForTerm(state.termCode, true).length;
+  const allLocalItems = localScheduleItemsForTerm(state.termCode, true);
+  const personalQuery = state.filters.personal ? state.filters.personal.toLowerCase() : "";
+  const localItems = personalQuery
+    ? allLocalItems.filter((item) => localScheduleFilterText(localScheduleItemToCourseRow(item)).toLowerCase().includes(personalQuery))
+    : allLocalItems;
+  const localCount = allLocalItems.length;
   const localSummary = localCount
     ? `<details class="local-schedule-inline"><summary>本地自定义安排 · ${localCount} 项</summary><div class="local-inline-head"><span>不会被教务刷新覆盖</span><button class="button button-ghost button-small" type="button" data-action="open-local-manager">管理</button></div>${renderLocalScheduleRecords(localItems)}</details>` : "";
   const records = schoolCourses.length
-    ? `<details class="course-records-details"><summary>本学期教务课程记录（${schoolCourses.length} 门课 · ${schoolPersonalScheduleRows(schoolCourses).length} 条排课）</summary>${renderCourseRowsTable(schoolCourses, false, "personal")}</details>` : "";
+    ? `<details class="course-records-details"><summary><span>教务课程记录</span><span class="details-count-pill">${schoolCourses.length} 门 · ${schoolPersonalScheduleRows(schoolCourses).length} 条</span></summary>${renderCourseRowsTable(schoolCourses, false, "personal")}</details>` : "";
   const week = state.scheduleDisplay.personal === "week";
   const weekRows = week ? filterScheduleWeekRows(scheduleRows, "personal") : [];
   const grid = week ? renderScheduleGrid(weekRows, "personal", { showDensityControls: false }) : "";
@@ -7998,7 +12172,7 @@ function renderWebVpnToolModal() {
   const output = state.webvpnTool.output
     ? `<label class="webvpn-tool-field"><span>生成结果</span><textarea id="webvpnOutput" readonly>${escapeHtml(state.webvpnTool.output)}</textarea></label><div class="webvpn-tool-actions"><button class="button button-primary" type="button" data-action="copy-webvpn-url">复制地址</button><button class="button button-ghost" type="button" data-action="open-webvpn-url">直接访问</button></div>`
     : "";
-  return `<div class="modal-backdrop" role="presentation"><section class="detail-modal webvpn-tool-modal" role="dialog" aria-modal="true" aria-label="WebVPN 地址生成器"><div class="detail-modal-head"><div><p class="eyebrow">WEBVPN URL</p><h3>WebVPN 地址生成器</h3><p class="muted">把普通 HTTP(S) 地址转换成东北大学 WebVPN 代理地址。</p></div><button class="button button-ghost detail-modal-close" type="button" data-action="close-webvpn-tool">关闭</button></div><div class="webvpn-quick-sites"><span>常用网站</span><div>${quickSites}</div></div><label class="webvpn-tool-field"><span>原始网址</span><div class="webvpn-tool-input-row"><input id="webvpnUrlInput" type="url" inputmode="url" autocomplete="off" spellcheck="false" value="${escapeHtml(state.webvpnTool.input)}" placeholder="https://example.com/path" /><button class="button button-primary" type="button" data-action="generate-webvpn-url">转换</button></div></label>${state.webvpnTool.error ? `<p class="webvpn-tool-error" role="alert">${escapeHtml(state.webvpnTool.error)}</p>` : ""}${output}<div class="settings-callout webvpn-tool-privacy"><strong>完全本地处理</strong><span>网址不会上传到任何服务器；生成结果仍需使用东北大学统一身份认证登录 WebVPN。部分网站经代理后可能功能受限。</span></div></section></div>`;
+  return `<div class="modal-backdrop" role="presentation"><section class="detail-modal webvpn-tool-modal" role="dialog" aria-modal="true" aria-label="WebVPN 地址生成器">${SHEET_HANDLE_MARKUP}<div class="detail-modal-head"><div><p class="eyebrow">WEBVPN URL</p><h3>WebVPN 地址生成器</h3><p class="muted">把普通 HTTP(S) 地址转换成东北大学 WebVPN 代理地址。</p></div><button class="button button-ghost detail-modal-close" type="button" data-action="close-webvpn-tool">关闭</button></div><div class="webvpn-quick-sites"><span>常用网站</span><div>${quickSites}</div></div><label class="webvpn-tool-field"><span>原始网址</span><div class="webvpn-tool-input-row"><input id="webvpnUrlInput" type="url" inputmode="url" autocomplete="off" spellcheck="false" value="${escapeHtml(state.webvpnTool.input)}" placeholder="https://example.com/path" /><button class="button button-primary" type="button" data-action="generate-webvpn-url">转换</button></div></label>${state.webvpnTool.error ? `<p class="webvpn-tool-error" role="alert">${escapeHtml(state.webvpnTool.error)}</p>` : ""}${output}<div class="settings-callout webvpn-tool-privacy"><strong>完全本地处理</strong><span>网址不会上传到任何服务器；生成结果仍需使用东北大学统一身份认证登录 WebVPN。部分网站经代理后可能功能受限。</span></div></section></div>`;
 }
 
 async function copyGeneratedWebVpnUrl() {
@@ -8035,7 +12209,7 @@ function currentTermSettingsBlock() {
   const source = state.currentTerm.mode === "manual" ? "手动设置" : state.currentTerm.detectedSource || "等待教务系统同步";
   const syncedText = state.currentTerm.syncedAt ? cacheDateText(state.currentTerm.syncedAt) : "尚未同步";
   const syncing = state.currentTerm.syncing;
-  return `<section class="settings-section current-term-settings"><div class="settings-intro"><h3>当前学期</h3></div><label class="settings-field"><span>默认使用的学期</span><select id="currentTermSelect" ${terms.length ? "" : "disabled"}>${options}</select><small>${escapeHtml(source)} · ${escapeHtml(syncedText)}</small></label>${state.currentTerm.error ? `<div class="schedule-note">${escapeHtml(state.currentTerm.error)}</div>` : ""}<div class="settings-actions"><button class="button button-primary" type="button" data-action="save-current-term" ${terms.length || selectedCode ? "" : "disabled"}>设为当前学期</button><button class="button button-ghost" type="button" data-action="sync-current-term" ${syncing ? "disabled" : ""}>${syncing ? "正在同步…" : "从教务系统同步"}</button></div><details class="settings-help"><summary>当前学期和查询学期有什么区别？</summary><p>当前学期用于初始化个人查询、新建本地安排和全校课表。各查询页仍可临时切换其他学期；首页、个人课表、成绩和考试共用顶部的查询学期，不会修改此设置。全校课表有独立的查询学期。</p><p>${state.currentTerm.mode === "manual" ? "当前使用手动设置；点击“从教务系统同步”可恢复自动模式。" : "当前跟随教务系统，正常刷新会继续检测学校当前学期。"}</p></details></section>`;
+  return `<section class="settings-section current-term-settings"><div class="settings-intro"><h3>当前学期</h3></div><label class="settings-field"><span>默认使用的学期</span><select id="currentTermSelect" ${terms.length ? "" : "disabled"}>${options}</select><small>${escapeHtml(source)} · ${escapeHtml(syncedText)}</small></label>${state.currentTerm.error ? `<div class="schedule-note">${escapeHtml(state.currentTerm.error)}</div>` : ""}<div class="settings-actions"><button class="button button-primary save-button particle-save-btn" type="button" data-action="save-current-term" data-save-state="idle" ${terms.length || selectedCode ? "" : "disabled"}>设为当前学期</button><button class="button button-ghost" type="button" data-action="sync-current-term" ${syncing ? "disabled" : ""}>${syncing ? "正在同步…" : "从教务系统同步"}</button></div><details class="settings-help"><summary>当前学期和查询学期有什么区别？</summary><p>当前学期用于初始化个人查询、新建本地安排和全校课表。各查询页仍可临时切换其他学期；首页、个人课表、成绩和考试共用顶部的查询学期，不会修改此设置。全校课表有独立的查询学期。</p><p>${state.currentTerm.mode === "manual" ? "当前使用手动设置；点击“从教务系统同步”可恢复自动模式。" : "当前跟随教务系统，正常刷新会继续检测学校当前学期。"}</p></details></section>`;
 }
 
 function settingsGroupMarkup(key, title, summary, body, initiallyOpen = false) {
@@ -8056,6 +12230,7 @@ function renderSettingsWithLocalOverlay() {
   const configuredCurrentCode = currentTermCodeFor(currentTermCandidates());
   const localCount = (state.localSchedule.items || []).filter((item) => item.termCode === configuredCurrentCode || !configuredCurrentCode).length;
   const tools = [
+    settingsToolMarkup("view-mooc", "慕课测验与作业", "中国大学 MOOC / SPOC 提醒", "M4 6a2 2 0 0 1 2-2h12a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V6Zm4 3h8M8 13h5M8 17h3m5-3 1.5 1.5L20 13"),
     settingsToolMarkup("view-all", "全校课表", "班级、教师、教室", "M4 5h16v14H4zM8 5v14m8-14v14M4 10h16M4 15h16"),
     settingsToolMarkup("open-webvpn-tool", "WebVPN 地址生成器", "生成校外访问链接", "M10 13a5 5 0 0 0 7 0l3-3a5 5 0 0 0-7-7l-2 2M14 11a5 5 0 0 0-7 0l-3 3a5 5 0 0 0 7 7l2-2")
   ];
@@ -8065,8 +12240,8 @@ function renderSettingsWithLocalOverlay() {
   }
   tools.push(settingsToolMarkup("open-portal", "原教务系统", "学校登录与原页面", "M14 3h7v7m0-7L10 14M10 4H4v16h16v-6"));
   const toolsBlock = `<section class="settings-tools-section" aria-label="更多工具"><div class="settings-intro"><h3>更多工具</h3></div><div class="settings-tool-grid">${tools.join("")}</div></section>`;
-  const campusBlock = `<section class="settings-section campus-settings"><div class="settings-intro"><h3>默认校区</h3></div><label class="settings-field"><span>默认校区</span><select id="campusSettingSelect"><option value="" ${state.campus.code ? "" : "selected"}>未设置</option><option value="nanhu" ${state.campus.code === CAMPUS_CODES.NANHU ? "selected" : ""}>南湖校区</option><option value="hunnan" ${state.campus.code === CAMPUS_CODES.HUNNAN ? "selected" : ""}>浑南校区</option></select><small>当前：${escapeHtml(campusLabel(state.campus.code))}</small></label><div class="settings-actions"><button class="button button-primary" type="button" data-action="save-campus-setting">保存校区</button></div><details class="settings-help"><summary>校区如何影响上课时间？</summary><p>课表只提供节次时，默认校区用于计算正在上课、下一节课和今日是否结束。课程地点中的明确校区优先。</p><p>南湖早课 08:00 开始，浑南早课 08:30 开始。南湖1–4节：08:00–11:40；浑南1–4节：08:30–12:10；5–8节：14:00–17:40；9–12节：18:30–22:00。</p></details></section>`;
-  const calendarBlock = `<section class="settings-section"><div class="settings-intro"><h3>教学周</h3></div><label class="settings-field"><span>第一周周日</span><input id="firstWeekStartInput" type="date" value="${escapeHtml(state.calendar.firstWeekStart)}" /><small>当前：${escapeHtml(currentText)}。必须选择周日。</small></label>${invalidWeekday ? `<div class="schedule-note">保存的日期不是周日，请重新选择。</div>` : ""}<div class="settings-actions"><button class="button button-primary" type="button" data-action="save-calendar-settings">保存学周</button><button class="button button-ghost" type="button" data-action="clear-calendar-settings">清除日期</button></div><details class="settings-help"><summary>如何设置第一周？</summary><p>按学校周日为一周第一天的规则，选择第一教学周的周日。日课表和周表会据此定位重复课程；一次性日程始终按真实日期显示。</p></details></section>`;
+  const campusBlock = `<section class="settings-section campus-settings"><div class="settings-intro"><h3>默认校区</h3></div><label class="settings-field"><span>默认校区</span><select id="campusSettingSelect"><option value="" ${state.campus.code ? "" : "selected"}>未设置</option><option value="nanhu" ${state.campus.code === CAMPUS_CODES.NANHU ? "selected" : ""}>南湖校区</option><option value="hunnan" ${state.campus.code === CAMPUS_CODES.HUNNAN ? "selected" : ""}>浑南校区</option></select><small>当前：${escapeHtml(campusLabel(state.campus.code))}</small></label><div class="settings-actions"><button class="button button-primary save-button particle-save-btn" type="button" data-action="save-campus-setting" data-save-state="idle">保存校区</button></div><details class="settings-help"><summary>校区如何影响上课时间？</summary><p>课表只提供节次时，默认校区用于计算正在上课、下一节课和今日是否结束。课程地点中的明确校区优先。</p><p>南湖早课 08:00 开始，浑南早课 08:30 开始。南湖1–4节：08:00–11:40；浑南1–4节：08:30–12:10；5–8节：14:00–17:40；9–12节：18:30–22:00。</p></details></section>`;
+  const calendarBlock = `<section class="settings-section"><div class="settings-intro"><h3>教学周</h3></div><label class="settings-field"><span>第一周周日</span><input id="firstWeekStartInput" type="date" value="${escapeHtml(state.calendar.firstWeekStart)}" /><small>当前：${escapeHtml(currentText)}。必须选择周日。</small></label>${invalidWeekday ? `<div class="schedule-note">保存的日期不是周日，请重新选择。</div>` : ""}<div class="settings-actions"><button class="button button-primary save-button particle-save-btn" type="button" data-action="save-calendar-settings" data-save-state="idle">保存学周</button><button class="button button-ghost" type="button" data-action="clear-calendar-settings">清除日期</button></div><details class="settings-help"><summary>如何设置第一周？</summary><p>按学校周日为一周第一天的规则，选择第一教学周的周日。日课表和周表会据此定位重复课程；一次性日程始终按真实日期显示。</p></details></section>`;
   const scheduleSummary = [compactTermName(currentTermName(configuredCurrentCode)), campusLabel(state.campus.code), firstWeekDate && !invalidWeekday ? `首周 ${calendarDateText(firstWeekDate)}` : "教学周待设置"].filter(Boolean).join(" · ");
   const scheduleGroup = settingsGroupMarkup("schedule", "课表设置", scheduleSummary, currentTermSettingsBlock() + campusBlock + calendarBlock, !configuredCurrentCode || !state.campus.code || !firstWeekDate || invalidWeekday);
   const loginOptions = IS_ANDROID_APP
@@ -8076,14 +12251,18 @@ function renderSettingsWithLocalOverlay() {
   const loginBlock = `<section class="settings-section"><div class="settings-intro"><h3>账户</h3></div><label class="settings-field"><span>默认登录方式</span><select id="loginMethodSelect">${loginOptions}</select><small>${escapeHtml(loginPrivacy)}</small></label><div class="settings-actions"><button class="button button-ghost" type="button" data-action="open-portal">${IS_ANDROID_APP ? "手动登录 / 其他方式" : "打开学校登录页"}</button>${IS_ANDROID_APP ? `<button class="button button-ghost" type="button" data-action="copy-login-diagnostics">复制登录诊断</button>` : ""}</div>${IS_ANDROID_APP ? `<details class="settings-help"><summary>后台登录如何恢复？</summary><p>教务或 E 码通会话失效时，会在后台使用本机加密凭据恢复；需要学校人工验证时，请通过手动登录完成。</p></details>` : ""}</section>`;
   const accessResolvedText = accessNetworkResolved === ACCESS_NETWORK_CAMPUS ? "校园网直连" : "WebVPN（校外）";
   const networkBlock = `<section class="settings-section"><div class="settings-intro"><h3>访问网络</h3></div><label class="settings-field"><span>访问方式</span><select id="accessNetworkSelect"><option value="auto" ${accessNetworkMode === ACCESS_NETWORK_AUTO ? "selected" : ""}>自动检测</option><option value="campus" ${accessNetworkMode === ACCESS_NETWORK_CAMPUS ? "selected" : ""}>校园网直连</option><option value="webvpn" ${accessNetworkMode === ACCESS_NETWORK_WEBVPN ? "selected" : ""}>WebVPN（校外）</option></select><small>当前实际使用：${escapeHtml(accessResolvedText)}</small></label><details class="settings-help"><summary>何时需要切换网络？</summary><p>校园网使用教务原地址，校外使用 WebVPN。自动检测无法连通时，可手动选择；切换后可能需要重新登录学校页面。</p></details></section>`;
-  const connectionGroup = settingsGroupMarkup("connection", "账户与连接", `${configuredLoginMethod === "builtin" ? "内置登录" : configuredLoginMethod === "wechat" ? "微信扫码" : "原网页账密"} · ${accessResolvedText}`, loginBlock + networkBlock);
+  const moocAuthBlock = `<section class="settings-section"><div class="settings-intro"><h3>中国大学 MOOC 账号</h3></div><p class="settings-description">${state.moocAuth.hasSaved ? `已保存账号：${escapeHtml(state.moocAuth.maskedAccount)} · ${state.moocAuth.autoLogin ? "会话过期自动重登" : "仅手动重登"}（电脑版全功能）` : "尚未保存中国大学 MOOC 账号；保存后可在会话过期时自动按电脑版恢复登录。"}</p><div class="settings-actions"><button class="button button-primary" type="button" data-action="open-mooc-account-modal">${state.moocAuth.hasSaved ? "管理慕课账号" : "记住慕课账号"}</button>${state.moocAuth.hasSaved ? `<button class="button button-ghost" type="button" data-action="auto-login-mooc" ${state.moocAuth.loggingIn ? "disabled" : ""}>立即自动登录</button>` : `<button class="button button-ghost" type="button" data-action="open-mooc-login">电脑版登录页</button>`}</div></section>`;
+  const connectionGroup = settingsGroupMarkup("connection", "账户与连接", `${configuredLoginMethod === "builtin" ? "内置登录" : configuredLoginMethod === "wechat" ? "微信扫码" : "原网页账密"} · ${accessResolvedText}`, loginBlock + networkBlock + moocAuthBlock);
+  const themeMode = readThemeMode();
+  const themeCard = `<section class="settings-theme-card" aria-label="外观主题"><div class="settings-theme-copy"><h3>外观主题</h3><p>切换浅色、深色或跟随系统</p></div><div class="theme-mode-segmented kokonut-segmented" data-seg-key="theme-mode" role="group" aria-label="外观主题模式">${[["system", "跟随系统"], ["light", "浅色"], ["dark", "深色"]].map(([val, label]) => `<button type="button" class="button button-small ${themeMode === val ? "button-primary is-active" : "button-ghost"}" data-action="set-theme-mode" data-theme-value="${val}" aria-pressed="${themeMode === val}">${label}</button>`).join("")}</div></section>`;
   const toastBlock = `<section class="settings-section"><label class="settings-row settings-toggle-row" for="toastNotificationsEnabled"><div><strong>显示操作提示</strong><small>保存、导出、登录和刷新时的底部临时提示</small></div><span class="settings-switch"><input id="toastNotificationsEnabled" type="checkbox" role="switch" ${toastEnabled ? "checked" : ""} /><span class="settings-switch-track" aria-hidden="true"></span></span></label><details class="settings-help"><summary>关闭后会隐藏哪些提示？</summary><p>关闭后隐藏所有底部临时提示，包括登录状态、缓存、刷新和操作结果。页面底部的连接状态卡和需要处理的登录错误仍会显示。</p></details></section>`;
-  const displayGroup = settingsGroupMarkup("display", "操作提示", toastEnabled ? "底部临时提示已开启" : "底部临时提示已关闭", toastBlock);
+  const displayGroup = settingsGroupMarkup("display", "操作提示", toastEnabled ? "临时提示已开启" : "临时提示已关闭", toastBlock);
   const cachePrivacy = IS_ANDROID_APP ? "查询缓存按学号隔离，不包含密码、验证码、Cookie 或令牌；Android 内置登录凭据另行由 Keystore 加密保存。" : "缓存按学号隔离，只保存查询结果；不会保存密码、验证码、Cookie 或令牌。";
-  const cacheBlock = `<section class="settings-section"><div class="settings-intro"><h3>教务数据缓存</h3></div><p class="settings-description">${escapeHtml(cacheStatus)}</p>${IS_ANDROID_APP ? `<div class="settings-actions"><button class="button button-ghost" type="button" data-action="clear-personal-cache">清除教务缓存</button></div>` : ""}<details class="settings-help"><summary>缓存与隐私</summary><p>教务系统暂时不可用时仍可查看上次结果。${escapeHtml(cachePrivacy)}</p></details></section>`;
-  const localBlock = `<section class="settings-section"><div class="settings-intro"><h3>自定义课表</h3></div><p class="settings-description">当前学期 ${localCount} 条安排 · 仅保存在本机</p><div class="settings-actions"><button class="button button-primary" type="button" data-action="open-local-manager">管理自定义安排</button><button class="button button-ghost" type="button" data-action="open-local-editor">+ 添加安排</button></div><div class="settings-actions local-transfer-actions">${localScheduleTransferActions()}</div><details class="settings-help settings-danger-zone"><summary>清除自定义安排</summary><p>清除全部自定义安排不会删除成绩、考试或学校课表；清除教务缓存也不会删除自定义安排。调休规则单独保留。</p><button class="button button-danger" type="button" data-action="clear-local-schedule">清除全部自定义安排</button></details></section>`;
+  const deleteButtonMarkup = (action, label, extraClass = "button-ghost") => `<button class="button ${extraClass}" type="button" data-action="${action}">${escapeHtml(label)}</button>`;
+  const cacheBlock = `<section class="settings-section"><div class="settings-intro"><h3>教务数据缓存</h3></div><p class="settings-description">${escapeHtml(cacheStatus)}</p>${IS_ANDROID_APP ? `<div class="settings-actions">${deleteButtonMarkup("clear-personal-cache", "清除教务缓存")}</div>` : ""}<details class="settings-help"><summary>缓存与隐私</summary><p>教务系统暂时不可用时仍可查看上次结果。${escapeHtml(cachePrivacy)}</p></details></section><section class="settings-section"><div class="settings-intro"><h3>中国大学 MOOC 缓存</h3></div><p class="settings-description">${escapeHtml(moocCacheStatusText())}</p><div class="settings-actions">${deleteButtonMarkup("clear-mooc-cache", "清除慕课缓存")}</div><details class="settings-help"><summary>会话失效保留策略</summary><p>仅保存已脱敏的在修课程与任务进度，不包含账号密码或 Cookie；即使 MOOC 踢掉登录，仍可离线查看任务与截止倒计时。</p></details></section>`;
+  const localBlock = `<section class="settings-section"><div class="settings-intro"><h3>自定义课表</h3></div><p class="settings-description">当前学期 ${localCount} 条安排 · 仅保存在本机</p><div class="settings-actions"><button class="button button-primary" type="button" data-action="open-local-manager">管理自定义安排</button><button class="button button-ghost" type="button" data-action="open-local-editor">+ 添加安排</button></div><div class="settings-actions local-transfer-actions">${localScheduleTransferActions("button button-ghost button-small")}</div><details class="settings-help settings-danger-zone"><summary>清除自定义安排</summary><p>清除全部自定义安排不会删除成绩、考试或学校课表；清除教务缓存也不会删除自定义安排。调休规则单独保留。</p>${deleteButtonMarkup("clear-local-schedule", "清除全部自定义安排", "button-danger")}</details></section>`;
   const dataGroup = settingsGroupMarkup("data", "数据管理", `教务缓存 · 当前学期 ${localCount} 条自定义安排`, cacheBlock + localBlock);
-  return `<div>${sectionHeading("设置", "")}<div class="panel settings-panel">${toolsBlock}<section class="settings-options-card" aria-label="应用设置">${scheduleGroup}${connectionGroup}${displayGroup}${dataGroup}</section></div>${renderWebVpnToolModal()}${renderCourseDetailModal()}${localScheduleModalMarkup()}</div>`;
+  return `<div>${sectionHeading("设置", "")}<div class="panel settings-panel">${toolsBlock}${themeCard}<section class="settings-options-card" aria-label="应用设置">${scheduleGroup}${connectionGroup}${displayGroup}${dataGroup}</section></div>${renderWebVpnToolModal()}${renderCourseDetailModal()}${localScheduleModalMarkup()}${renderMoocAccountModal()}</div>`;
 }
 
 function updatePersonalTermSelect() {
@@ -8166,7 +12345,24 @@ function localScheduleCsvEntries(scope = "personal") {
 }
 
 function localScheduleCsvHasRows(scope = "personal") {
-  return localScheduleCsvEntries(scope).length > 0;
+  if (scope !== "personal") return localScheduleCsvEntries(scope).length > 0;
+  const merged = mergedPersonalScheduleRows();
+  for (let i = 0; i < merged.length; i += 1) {
+    const course = merged[i];
+    if (!scheduleItemIsEvent(course) && !course.dayMoveExcludedDates?.length && displayValue(course.name, "")) {
+      return true;
+    }
+  }
+  const localEvents = localScheduleItemsForTerm(state.termCode);
+  for (let i = 0; i < localEvents.length; i += 1) {
+    const item = localEvents[i];
+    if (item.type !== "event" || !item.title) continue;
+    const date = normalizeCalendarDate(item.event.date);
+    const info = date ? academicDayInfo(date) : null;
+    const range = scheduleItemSectionRange(localScheduleItemToCourseRow(item));
+    if (info && info.week !== null && range) return true;
+  }
+  return false;
 }
 
 function localExportScheduleCsv(scope = "personal") {
@@ -8326,7 +12522,7 @@ function findLocalScheduleConflicts(candidate) {
   return conflicts;
 }
 
-async function commitLocalSchedule(candidate, choice = "both") {
+async function commitLocalSchedule(candidate, choice = "both", { button = null, event = null } = {}) {
   const conflicts = state.localSchedule.conflict?.conflicts || [];
   if (choice === "existing") {
     state.localSchedule.conflict = null;
@@ -8352,19 +12548,22 @@ async function commitLocalSchedule(candidate, choice = "both") {
   }
   nextItems.push(candidate);
   state.localSchedule.items = nextItems;
+  await persistLocalSchedule();
+  if (typeof runParticleSaveTransition === "function") {
+    await runParticleSaveTransition(button, { event, label: "已保存", holdMs: 560 });
+  }
   state.localSchedule.conflict = null;
   state.localSchedule.editorOpen = false;
   state.localSchedule.editingId = "";
   state.localSchedule.draft = null;
   state.localSchedule.editorError = "";
-  await persistLocalSchedule();
   updatePersonalTermSelect();
   setNotice(choice === "new" ? "已保存；冲突教务排课仅在本地组合课表中隐藏。" : "自定义安排已保存。", "success");
   render();
   return true;
 }
 
-async function saveLocalScheduleFromEditor() {
+async function saveLocalScheduleFromEditor(button = null, event = null) {
   const candidate = localScheduleFormCandidate();
   state.localSchedule.draft = candidate;
   const error = localScheduleValidate(candidate);
@@ -8379,7 +12578,7 @@ async function saveLocalScheduleFromEditor() {
     render();
     return;
   }
-  await commitLocalSchedule(candidate, "both");
+  await commitLocalSchedule(candidate, "both", { button, event });
 }
 
 function openLocalScheduleEditor(item = null, type = "course") {
@@ -8394,10 +12593,8 @@ function openLocalScheduleEditor(item = null, type = "course") {
 }
 
 async function clearAllLocalSchedule() {
-  const confirmed = typeof window.confirm === "function"
-    ? window.confirm("确定清除全部自定义安排？\n只删除你手动创建的数据，不影响教务系统课程。")
-    : true;
-  if (!confirmed) return;
+  const prevItems = (state.localSchedule.items || []).slice();
+  const prevHidden = (state.localSchedule.hiddenSchoolEntries || []).slice();
   // Day moves have their own delete controls; clearing custom items must not
   // erase unrelated rules from the shared local envelope.
   try {
@@ -8416,6 +12613,58 @@ async function clearAllLocalSchedule() {
   state.localSchedule.lastCsvSkipped = 0;
   setNotice("已清除全部自定义安排；教务数据未受影响。", "success");
   render();
+  if (prevItems.length || prevHidden.length) {
+    showUndoToast("已清除全部自定义安排", async () => {
+      state.localSchedule.items = prevItems;
+      state.localSchedule.hiddenSchoolEntries = prevHidden;
+      await persistLocalSchedule();
+      setNotice("已恢复自定义安排。", "success");
+      render();
+    }, 5000);
+  }
+}
+
+async function performDeleteLocalSchedule(itemId) {
+  const item = (state.localSchedule.items || []).find((candidate) => candidate.id === itemId);
+  if (!item) return false;
+  const removedHidden = (state.localSchedule.hiddenSchoolEntries || []).filter((entry) => entry.hiddenByLocalId === item.id);
+  const rows = typeof document.querySelectorAll === "function"
+    ? Array.from(document.querySelectorAll(`[data-local-schedule-row]`))
+      .filter((el) => el.dataset?.localScheduleRow === item.id && typeof el.animate === "function")
+    : [];
+  if (rows.length && interfaceMotionEnabled()) {
+    await Promise.allSettled(rows.map((row) => {
+      const h = row.getBoundingClientRect ? Math.max(0, Math.round(row.getBoundingClientRect().height)) : 64;
+      row.style.overflow = "hidden";
+      return row.animate([
+        { opacity: 1, transform: "translate3d(0, 0, 0) scale(1)", height: `${h}px`, paddingTop: "12px", paddingBottom: "12px" },
+        { opacity: 0, transform: "translate3d(-24px, 0, 0) scale(0.96)", height: "0px", paddingTop: "0px", paddingBottom: "0px", marginTop: "0px", marginBottom: "0px", borderWidth: "0px" }
+      ], { duration: 240, easing: "cubic-bezier(0.23, 1, 0.32, 1)", fill: "forwards" }).finished;
+    }));
+  }
+  state.localSchedule.items = state.localSchedule.items.filter((candidate) => candidate.id !== item.id);
+  state.localSchedule.hiddenSchoolEntries = state.localSchedule.hiddenSchoolEntries.filter((entry) => entry.hiddenByLocalId !== item.id);
+  if (state.selectedCourse?.localId === item.id) state.selectedCourse = null;
+  await persistLocalSchedule();
+  setNotice(`已删除“${item.title}”。`, "success");
+  render();
+  showUndoToast(`已删除「${item.title || "未命名安排"}」`, async () => {
+    if (!state.localSchedule.items.some((candidate) => candidate.id === item.id)) {
+      state.localSchedule.items = [...state.localSchedule.items, item];
+    }
+    if (removedHidden.length) {
+      const existingKeys = new Set(state.localSchedule.hiddenSchoolEntries.map((entry) => `${entry.termCode || ""}|${entry.key}`));
+      removedHidden.forEach((entry) => {
+        if (!existingKeys.has(`${entry.termCode || ""}|${entry.key}`)) {
+          state.localSchedule.hiddenSchoolEntries.push(entry);
+        }
+      });
+    }
+    await persistLocalSchedule();
+    setNotice(`已撤销删除“${item.title}”。`, "success");
+    render();
+  }, 5000);
+  return true;
 }
 
 // 本地课表的点击动作；由内容区唯一的 click 分发器（见 contentActionHandlers）调用。
@@ -8451,15 +12700,15 @@ const localScheduleActionHandlers = {
     state.localSchedule.editorError = "";
     render();
   },
-  "save-local-schedule": () => saveLocalScheduleFromEditor(),
+  "save-local-schedule": (button, event) => saveLocalScheduleFromEditor(button, event),
   "close-local-conflict": () => {
     state.localSchedule.conflict = null;
     render();
   },
-  "resolve-local-conflict": async (button) => {
+  "resolve-local-conflict": async (button, event) => {
     const choice = button.dataset.conflictChoice || "both";
     const candidate = state.localSchedule.conflict?.candidate;
-    if (candidate) await commitLocalSchedule(candidate, choice);
+    if (candidate) await commitLocalSchedule(candidate, choice, { button, event });
   },
   "show-local-schedule": (button) => {
     const item = localScheduleItemForButton(button);
@@ -8483,17 +12732,18 @@ const localScheduleActionHandlers = {
     copy.updatedAt = copy.createdAt;
     return openLocalScheduleEditor(copy, copy.type);
   },
-  "delete-local-schedule": async (button) => {
+  "delete-local-schedule": (button) => {
     const item = localScheduleItemForButton(button);
     if (!item) return;
-    const confirmed = typeof window.confirm === "function" ? window.confirm(`删除“${item.title}”？\n删除后无法自动恢复。`) : true;
-    if (!confirmed) return;
-    state.localSchedule.items = state.localSchedule.items.filter((candidate) => candidate.id !== item.id);
-    state.localSchedule.hiddenSchoolEntries = state.localSchedule.hiddenSchoolEntries.filter((entry) => entry.hiddenByLocalId !== item.id);
-    if (state.selectedCourse?.localId === item.id) state.selectedCourse = null;
-    await persistLocalSchedule();
-    setNotice(`已删除“${item.title}”。`, "success");
-    render();
+    openConfirmDialog({
+      title: `删除“${item.title || "未命名安排"}”？`,
+      message: "向右滑动下方滑块即可删除，5 秒内仍可通过底部悬浮条撤销。",
+      confirmLabel: "滑动确认删除",
+      confirmingLabel: "正在删除…",
+      doneLabel: "已删除",
+      cancelLabel: "取消",
+      onConfirm: () => performDeleteLocalSchedule(item.id)
+    });
   },
   "toggle-local-schedule": async (button) => {
     const item = localScheduleItemForButton(button);
@@ -8516,7 +12766,17 @@ const localScheduleActionHandlers = {
     state.localSchedule.managerOpen = false;
     render();
   },
-  "clear-local-schedule": () => clearAllLocalSchedule()
+  "clear-local-schedule": () => {
+    openConfirmDialog({
+      title: "清除全部自定义安排？",
+      message: "只删除你手动创建的安排，不影响教务系统课程，5 秒内仍可撤销。",
+      confirmLabel: "滑动清除全部",
+      confirmingLabel: "正在清除…",
+      doneLabel: "已清除",
+      cancelLabel: "取消",
+      onConfirm: () => clearAllLocalSchedule()
+    });
+  }
 };
 
 function localScheduleItemForButton(button) {
@@ -8533,29 +12793,53 @@ function courseChipMarkup(course, scope = "personal", extraClass = "", style = "
 }
 
 function courseWeekNumbers(course) {
+  if (course && typeof course === "object") {
+    const cached = courseWeekNumbersWeakCache.get(course);
+    if (cached && cached.weeks === course.weeks) return cached.value;
+  }
   const text = displayValue(course?.weeks, "");
-  const numbers = new Set();
-  [...text.matchAll(/(\d+)\s*(?:[-~至]\s*(\d+))?\s*周?\s*(?:[（(]\s*(单|双)\s*[）)])?/g)].forEach((match) => {
-    const start = Number(match[1]);
-    const end = Number(match[2] || match[1]);
-    if (!start || !end) return;
-    const parity = match[3] === "单" ? 1 : match[3] === "双" ? 0 : null;
-    for (let week = Math.min(start, end); week <= Math.max(start, end); week += 1) {
-      if (parity === null || week % 2 === parity) numbers.add(week);
+  let numbers = courseWeekNumbersTextCache.get(text);
+  if (!numbers) {
+    numbers = new Set();
+    if (text) {
+      for (const match of text.matchAll(/(\d+)\s*(?:[-~至]\s*(\d+))?\s*周?\s*(?:[（(]\s*(单|双)\s*[）)])?/g)) {
+        const start = Number(match[1]);
+        const end = Number(match[2] || match[1]);
+        if (!start || !end) continue;
+        const parity = match[3] === "单" ? 1 : match[3] === "双" ? 0 : null;
+        const lo = Math.min(start, end);
+        const hi = Math.max(start, end);
+        for (let week = lo; week <= hi; week += 1) {
+          if (parity === null || week % 2 === parity) numbers.add(week);
+        }
+      }
     }
-  });
+    courseWeekNumbersTextCache.set(text, numbers);
+  }
+  if (course && typeof course === "object") {
+    courseWeekNumbersWeakCache.set(course, { weeks: course.weeks, value: numbers });
+  }
   return numbers;
 }
 
 const SUNDAY_FIRST_DAY_NAMES = ["周日", "周一", "周二", "周三", "周四", "周五", "周六"];
 
 function courseDayIndex(course) {
+  if (course && typeof course === "object") {
+    const cached = courseDayIndexWeakCache.get(course);
+    if (cached && cached.weekday === course.weekday && cached.detail === course.detail) {
+      return cached.value;
+    }
+  }
   const source = course?.weekday || course?.detail || "";
   const parsed = parseDay(source);
-  if (!parsed) return -1;
   // parseDay 保留原系统“星期一=1…星期日=7”的表示；界面统一换成
   // JavaScript/学校日历使用的“周日=0…周六=6”。
-  return parsed === 7 ? 0 : parsed;
+  const value = !parsed ? -1 : (parsed === 7 ? 0 : parsed);
+  if (course && typeof course === "object") {
+    courseDayIndexWeakCache.set(course, { weekday: course.weekday, detail: course.detail, value });
+  }
+  return value;
 }
 
 function normalizeCalendarDate(value) {
@@ -8710,11 +12994,16 @@ function renderScheduleWeekControls(rows, scope = "personal", { compact = false 
   }
   if (!numbers.length) return "";
   const selectId = scope === "all-detail" ? "allDetailWeekSelect" : "personalWeekSelect";
+  const options = [`<option value="all" ${selected === "all" ? "selected" : ""}>${scope === "personal" ? "学期课表（全部周次叠加）" : "全部周次（叠加查看）"}</option>`, ...numbers.map((week) => `<option value="${week}" ${String(selected) === String(week) ? "selected" : ""}>第${week}周</option>`)].join("");
+  if (compact) {
+    const selectControl = `<label class="personal-week-control"><span class="sr-only">查看周次</span><select id="${selectId}" aria-label="查看周次">${options}</select></label>`;
+    if (scope === "personal") {
+      return `<div class="personal-week-stepper"><button class="button button-ghost button-small" type="button" data-action="prev-personal-week" aria-label="上一周">‹</button>${selectControl}<button class="button button-ghost button-small" type="button" data-action="next-personal-week" aria-label="下一周">›</button></div>`;
+    }
+    return selectControl;
+  }
   const visibleRows = filterScheduleWeekRows(rows, scope);
   const selectedText = selected === "all" ? "全部周次" : `第${selected}周`;
-  const allWeeksLabel = scope === "personal" ? "学期课表（全部周次叠加）" : "全部周次（叠加查看）";
-  const options = [`<option value="all" ${selected === "all" ? "selected" : ""}>${allWeeksLabel}</option>`, ...numbers.map((week) => `<option value="${week}" ${String(selected) === String(week) ? "selected" : ""}>第${week}周</option>`)].join("");
-  if (compact) return `<label class="personal-week-control"><span class="sr-only">查看周次</span><select id="${selectId}" aria-label="查看周次">${options}</select></label>`;
   const hint = scope === "personal" && selected !== "all" && String(selected) === defaultPersonalScheduleWeek()
     ? "已按开学日期定位当前周，也可切换整学期或其他周"
     : "选择单周后，网格只保留该周课程";
@@ -8722,10 +13011,7 @@ function renderScheduleWeekControls(rows, scope = "personal", { compact = false 
 }
 
 function scheduleWeeksOverlap(left, right) {
-  const leftWeeks = courseWeekNumbers(left);
-  const rightWeeks = courseWeekNumbers(right);
-  if (!leftWeeks.size || !rightWeeks.size) return true;
-  return [...leftWeeks].some((week) => rightWeeks.has(week));
+  return weekMasksOverlap(left, right);
 }
 
 function courseTransferKey(scope, index) {
@@ -9233,10 +13519,11 @@ function downloadScheduleCsv(csv, fileName) {
 }
 
 function scheduleExportButtons(scope, backAction = "") {
+  const sizeClass = scope === "personal" ? "" : " button-small";
   const csvAction = scheduleCsvHasRows(scope)
-    ? `<button class="button button-ghost button-small" type="button" data-action="export-schedule-csv" data-schedule-scope="${scope}">导出 CSV</button>`
+    ? `<button class="button button-ghost${sizeClass}" type="button" data-action="export-schedule-csv" data-schedule-scope="${scope}">导出 CSV</button>`
     : "";
-  return `<button class="button button-primary button-small" type="button" data-action="open-schedule-image-export" data-schedule-scope="${scope}">导出图片</button>${csvAction}${backAction}`;
+  return `<button class="button button-ghost${sizeClass}" type="button" data-action="open-schedule-image-export" data-schedule-scope="${scope}">导出图片</button>${csvAction}${backAction}`;
 }
 
 function scheduleExportActions(scope, backAction = "") {
@@ -9257,7 +13544,7 @@ function renderScheduleExportModal() {
     `<option value="all" ${selected === "all" ? "selected" : ""}>整个学期（全部周次）</option>`,
     ...numbers.map((week) => `<option value="${week}" ${selected === String(week) ? "selected" : ""}>第${week}周</option>`)
   ].join("");
-  return `<div class="modal-backdrop" role="presentation"><section class="detail-modal schedule-export-modal" role="dialog" aria-modal="true" aria-label="导出课表图片"><div class="detail-modal-head"><div><p class="eyebrow">SCHEDULE IMAGE</p><h3>${title}</h3><p class="muted">导出图片使用节次 × 星期网格；每门课按完整节次跨行，相同节次的多周安排才合并展示，不同节次保持独立卡片并列显示，并会按课程类型使用不同浅色背景。</p></div><button class="button button-ghost detail-modal-close" type="button" data-action="close-schedule-export">关闭</button></div><div class="schedule-export-choice"><label><span>导出范围</span><select id="scheduleExportWeekSelect" ${rows.length ? "" : "disabled"}>${options}</select></label><div class="schedule-export-summary"><strong>${exportRows.length} 条将导出${selected === "all" ? "" : ` · 本学期共 ${rows.length} 条`}</strong><span>${numbers.length ? `可选第 ${numbers.join("、")} 周` : "未识别到周次，将按课程原始信息导出"}</span></div></div><div class="schedule-export-tip"><strong>图片布局说明</strong><span>左侧是节次、顶部是星期；课程卡片会覆盖各自完整的第 N-M 节。只有星期和节次范围都相同的安排会合并到同一张卡片；范围不同的冲突课程会保留独立卡片并按列排列。必修、选修、实验实践、通识、体育素养等课程会使用不同的浅色背景辅助区分。</span></div>${exportState.error ? `<div class="error-card schedule-export-error"><h4>生成失败</h4><p>${escapeHtml(exportState.error)}</p></div>` : ""}<div class="schedule-export-actions"><button class="button button-ghost" type="button" data-action="close-schedule-export">取消</button><button class="button button-primary" type="button" data-action="confirm-schedule-image-export" ${exportRows.length ? "" : "disabled"}>生成并保存图片</button></div></section></div>`;
+  return `<div class="modal-backdrop" role="presentation"><section class="detail-modal schedule-export-modal" role="dialog" aria-modal="true" aria-label="导出课表图片">${SHEET_HANDLE_MARKUP}<div class="detail-modal-head"><div><p class="eyebrow">SCHEDULE IMAGE</p><h3>${title}</h3><p class="muted">导出图片使用节次 × 星期网格；每门课按完整节次跨行，相同节次的多周安排才合并展示，不同节次保持独立卡片并列显示，并会按课程类型使用不同浅色背景。</p></div><button class="button button-ghost detail-modal-close" type="button" data-action="close-schedule-export">关闭</button></div><div class="schedule-export-choice"><label><span>导出范围</span><select id="scheduleExportWeekSelect" ${rows.length ? "" : "disabled"}>${options}</select></label><div class="schedule-export-summary"><strong>${exportRows.length} 条将导出${selected === "all" ? "" : ` · 本学期共 ${rows.length} 条`}</strong><span>${numbers.length ? `可选第 ${numbers.join("、")} 周` : "未识别到周次，将按课程原始信息导出"}</span></div></div><div class="schedule-export-tip"><strong>图片布局说明</strong><span>左侧是节次、顶部是星期；课程卡片会覆盖各自完整的第 N-M 节。只有星期和节次范围都相同的安排会合并到同一张卡片；范围不同的冲突课程会保留独立卡片并按列排列。必修、选修、实验实践、通识、体育素养等课程会使用不同的浅色背景辅助区分。</span></div>${exportState.error ? `<div class="error-card schedule-export-error"><h4>生成失败</h4><p>${escapeHtml(exportState.error)}</p></div>` : ""}<div class="schedule-export-actions"><button class="button button-ghost" type="button" data-action="close-schedule-export">取消</button><button class="button button-primary" type="button" data-action="confirm-schedule-image-export" ${exportRows.length ? "" : "disabled"}>生成并保存图片</button></div></section></div>`;
 }
 
 function canvasTextLines(context, value, maxWidth, maxLines = Number.POSITIVE_INFINITY) {
@@ -9372,87 +13659,87 @@ function scheduleExportPalette(course, scope = "personal") {
   switch (theme) {
     case "elective":
       return {
-        bg: "#eef8f2",
-        top: "#e4f3ea",
-        border: "#d5e9dd",
-        accent: "#58a77b",
-        accentSoft: "#dff0e6",
-        title: "#1f4f39",
-        text: "#4f6e60",
-        muted: "#759181",
-        badgeBg: "#d7eddf",
-        badgeText: "#2e7a55",
-        divider: "#d9e8df"
+        bg: "#ecfdf5",
+        top: "#d1fae5",
+        border: "#a7f3d0",
+        accent: "#10b981",
+        accentSoft: "#d1fae5",
+        title: "#064e3b",
+        text: "#047857",
+        muted: "#059669",
+        badgeBg: "#d1fae5",
+        badgeText: "#065f46",
+        divider: "#a7f3d0"
       };
     case "general":
       return {
-        bg: "#f3efff",
-        top: "#ebe4ff",
-        border: "#e2d8fa",
-        accent: "#8b6de5",
-        accentSoft: "#e7dfff",
-        title: "#47327b",
-        text: "#665790",
-        muted: "#8879ad",
-        badgeBg: "#e5dcff",
-        badgeText: "#6a4dcb",
-        divider: "#e3dcf3"
+        bg: "#f5f3ff",
+        top: "#ede9fe",
+        border: "#ddd6fe",
+        accent: "#6366f1",
+        accentSoft: "#e0e7ff",
+        title: "#312e81",
+        text: "#4338ca",
+        muted: "#6366f1",
+        badgeBg: "#e0e7ff",
+        badgeText: "#3730a3",
+        divider: "#ddd6fe"
       };
     case "lab":
       return {
-        bg: "#fff6ea",
-        top: "#ffefd2",
-        border: "#f2e0be",
-        accent: "#d89a33",
-        accentSoft: "#f8e6bf",
-        title: "#6f4a0b",
-        text: "#82653a",
-        muted: "#a08356",
-        badgeBg: "#faebc9",
-        badgeText: "#aa7316",
-        divider: "#f0e1c2"
+        bg: "#fffbeb",
+        top: "#fef3c7",
+        border: "#fde68a",
+        accent: "#f59e0b",
+        accentSoft: "#fef3c7",
+        title: "#78350f",
+        text: "#92400e",
+        muted: "#b45309",
+        badgeBg: "#fef3c7",
+        badgeText: "#92400e",
+        divider: "#fde68a"
       };
     case "sport":
       return {
-        bg: "#fff1f4",
-        top: "#ffe5eb",
-        border: "#f2d7df",
-        accent: "#de7b96",
-        accentSoft: "#f8dbe3",
-        title: "#7a3346",
-        text: "#8d5b67",
-        muted: "#a77883",
-        badgeBg: "#f7dbe3",
-        badgeText: "#bb5875",
-        divider: "#eed8de"
+        bg: "#fff1f2",
+        top: "#ffe4e6",
+        border: "#fecdd3",
+        accent: "#f43f5e",
+        accentSoft: "#ffe4e6",
+        title: "#881337",
+        text: "#be123c",
+        muted: "#e11d48",
+        badgeBg: "#ffe4e6",
+        badgeText: "#9f1239",
+        divider: "#fecdd3"
       };
     case "mixed":
       return {
-        bg: "#f5f7fb",
-        top: "#eef2f8",
-        border: "#dde5f1",
-        accent: "#7b8da9",
-        accentSoft: "#e8eef6",
-        title: "#30445f",
-        text: "#5b6d86",
-        muted: "#7f8ea5",
-        badgeBg: "#e3eaf4",
-        badgeText: "#59718f",
-        divider: "#dfe6f0"
+        bg: "#f4f4f5",
+        top: "#e4e4e7",
+        border: "#d4d4d8",
+        accent: "#52525b",
+        accentSoft: "#e4e4e7",
+        title: "#18181b",
+        text: "#3f3f46",
+        muted: "#71717a",
+        badgeBg: "#e4e4e7",
+        badgeText: "#27272a",
+        divider: "#d4d4d8"
       };
     default:
       return {
-        bg: "#eef4ff",
-        top: "#e4eeff",
-        border: "#d3e1fb",
-        accent: "#5d87f7",
-        accentSoft: "#dae6ff",
-        title: "#21406e",
-        text: "#536a91",
-        muted: "#7686a4",
-        badgeBg: "#d9e6ff",
-        badgeText: "#3d69c4",
-        divider: "#d9e5f7"
+        bg: "#f0f9ff",
+        top: "#e0f2fe",
+        border: "#bae6fd",
+        accent: "#0ea5e9",
+        accentSoft: "#e0f2fe",
+        title: "#0c4a6e",
+        text: "#0369a1",
+        muted: "#0284c7",
+        badgeBg: "#e0f2fe",
+        badgeText: "#075985",
+        divider: "#bae6fd"
       };
   }
 }
@@ -9616,7 +13903,7 @@ function drawScheduleExportCard(context, course, x, y, width, height, selectedWe
     scheduleBandHeight
   } = metrics;
   context.save();
-  context.shadowColor = "rgba(30, 52, 90, 0.07)";
+  context.shadowColor = "rgba(9, 9, 11, 0.06)";
   context.shadowBlur = 12;
   context.shadowOffsetY = 4;
   canvasRoundedRect(context, x, y, width, height, 16);
@@ -9853,10 +14140,10 @@ function buildScheduleExportCanvas(rows, scope, selectedWeek) {
   canvas.width = width;
   canvas.height = height;
   const context = canvas.getContext("2d");
-  context.fillStyle = "#f6f8fc";
+  context.fillStyle = "#fafafa";
   context.fillRect(0, 0, width, height);
   context.save();
-  context.shadowColor = "rgba(22, 40, 73, 0.06)";
+  context.shadowColor = "rgba(9, 9, 11, 0.05)";
   context.shadowBlur = 20;
   context.shadowOffsetY = 6;
   canvasRoundedRect(context, outer, 28, width - outer * 2, 108, 24);
@@ -9865,42 +14152,42 @@ function buildScheduleExportCanvas(rows, scope, selectedWeek) {
   context.restore();
   context.save();
   canvasRoundedRect(context, outer, 28, width - outer * 2, 108, 24);
-  context.strokeStyle = "#dfe7f3";
+  context.strokeStyle = "#e4e4e7";
   context.lineWidth = 1.5;
   context.stroke();
   context.restore();
   canvasRoundedRect(context, outer + 24, 52, 18, 58, 9);
-  context.fillStyle = "#5d87f7";
+  context.fillStyle = "#18181b";
   context.fill();
-  context.fillStyle = "#23406d";
+  context.fillStyle = "#18181b";
   context.font = "700 38px -apple-system, BlinkMacSystemFont, 'Segoe UI', 'Microsoft YaHei', sans-serif";
   context.fillText(scope === "all-detail" ? `全校课表 · ${state.allDetail?.name || "详情"}` : "个人课表", outer + 58, 74);
-  context.fillStyle = "#6a7f9f";
+  context.fillStyle = "#71717a";
   context.font = "500 20px -apple-system, BlinkMacSystemFont, 'Segoe UI', 'Microsoft YaHei', sans-serif";
   context.fillText(`${scheduleExportTermLabel()} · ${selectedWeek === "all" ? "整个学期" : `第${selectedWeek}周`} · 节次 × 星期网格 · 课程按完整节次跨行`, outer + 58, 111);
 
   const headerX = outer + sectionLabelWidth + gap;
   const headerY = gridTop;
-  context.fillStyle = "#edf3ff";
-  context.strokeStyle = "#d9e4f4";
+  context.fillStyle = "#f4f4f5";
+  context.strokeStyle = "#e4e4e7";
   context.lineWidth = 1.5;
   context.fillRect(outer, headerY, sectionLabelWidth, headerHeight);
   context.strokeRect(outer, headerY, sectionLabelWidth, headerHeight);
-  context.fillStyle = "#476a9f";
+  context.fillStyle = "#18181b";
   context.font = "700 20px -apple-system, BlinkMacSystemFont, 'Segoe UI', 'Microsoft YaHei', sans-serif";
   context.fillText("节次", outer + 46, headerY + 42);
   SUNDAY_FIRST_DAY_NAMES.forEach((name, day) => {
     const x = headerX + day * (columnWidth + gap);
-    context.fillStyle = "#edf3ff";
+    context.fillStyle = "#f4f4f5";
     context.fillRect(x, headerY, columnWidth, headerHeight);
-    context.strokeStyle = "#d9e4f4";
+    context.strokeStyle = "#e4e4e7";
     context.strokeRect(x, headerY, columnWidth, headerHeight);
-    context.fillStyle = "#476a9f";
+    context.fillStyle = "#18181b";
     context.font = "700 20px -apple-system, BlinkMacSystemFont, 'Segoe UI', 'Microsoft YaHei', sans-serif";
     context.fillText(name, x + 16, headerY + 42);
     const arrangements = dayItems[day].reduce((total, item) => total + scheduleExportEntryCount(item.course), 0);
     const coursesCount = scheduleExportUniqueCourseCount(dayItems[day].map((item) => item.course));
-    context.fillStyle = "#8092ac";
+    context.fillStyle = "#71717a";
     context.font = "500 14px -apple-system, BlinkMacSystemFont, 'Segoe UI', 'Microsoft YaHei', sans-serif";
     const countText = coursesCount === arrangements
       ? `${coursesCount} 门课`
@@ -9912,18 +14199,18 @@ function buildScheduleExportCanvas(rows, scope, selectedWeek) {
   let rowTop = gridTop + headerHeight;
   rowHeights.forEach((rowHeight, section) => {
     rowTops[section] = rowTop;
-    context.fillStyle = section % 2 ? "#f8fbff" : "#f1f5fb";
+    context.fillStyle = section % 2 ? "#fafafa" : "#f4f4f5";
     context.fillRect(outer, rowTop, sectionLabelWidth, rowHeight);
-    context.strokeStyle = "#d9e4f4";
+    context.strokeStyle = "#e4e4e7";
     context.strokeRect(outer, rowTop, sectionLabelWidth, rowHeight);
-    context.fillStyle = "#5b7397";
+    context.fillStyle = "#52525b";
     context.font = "700 18px -apple-system, BlinkMacSystemFont, 'Segoe UI', 'Microsoft YaHei', sans-serif";
     context.fillText(`第${section + 1}节`, outer + 39, rowTop + Math.min(48, rowHeight / 2 + 8));
     for (let day = 0; day < 7; day += 1) {
       const x = headerX + day * (columnWidth + gap);
-      context.fillStyle = section % 2 ? "#ffffff" : "#fcfdff";
+      context.fillStyle = section % 2 ? "#ffffff" : "#fafafa";
       context.fillRect(x, rowTop, columnWidth, rowHeight);
-      context.strokeStyle = "#d9e4f4";
+      context.strokeStyle = "#e4e4e7";
       context.strokeRect(x, rowTop, columnWidth, rowHeight);
     }
     rowTop += rowHeight;
@@ -9943,13 +14230,13 @@ function buildScheduleExportCanvas(rows, scope, selectedWeek) {
     canvasRoundedRect(context, outer, y, width - outer * 2, unplacedHeight, 16);
     context.fillStyle = "#ffffff";
     context.fill();
-    context.strokeStyle = "#dfe7f4";
+    context.strokeStyle = "#e4e4e7";
     context.lineWidth = 2;
     context.stroke();
-    context.fillStyle = "#edf3ff";
+    context.fillStyle = "#f4f4f5";
     canvasRoundedRect(context, outer, y, width - outer * 2, 60, 16);
     context.fill();
-    context.fillStyle = "#476da9";
+    context.fillStyle = "#18181b";
     context.font = "700 20px -apple-system, BlinkMacSystemFont, 'Segoe UI', 'Microsoft YaHei', sans-serif";
     context.fillText(unplaced.some((course) => course.source === "local" && course.localType === "event") ? "本周其他日程 / 未识别节次的安排" : "未识别星期或节次的课程", outer + cellPadding, y + 38);
     unplaced.forEach((course, index) => {
@@ -10058,37 +14345,69 @@ function courseMobileArrangementMarkup(arrangement, index, scope = "personal") {
   return `<li><button class="course-arrangement-item${unresolved ? " is-unresolved" : ""}" ${action} title="查看第${index + 1}条排课详情"><span class="course-arrangement-summary"><span class="course-arrangement-week">${escapeHtml(weekText)}</span><span class="course-arrangement-slot">${escapeHtml(timingText)}</span>${clockText ? `<time class="course-arrangement-clock">${escapeHtml(clockText)}</time>` : ""}</span><small class="course-arrangement-meta">${escapeHtml(metaText)}</small></button></li>`;
 }
 
+let renderCourseRowsTableMemo = null;
 function renderCourseRowsTable(rows, includeDetail = false, scope = "personal") {
+  const inputRows = Array.isArray(rows) ? rows : [];
+  if (scope === "personal"
+    && renderCourseRowsTableMemo
+    && renderCourseRowsTableMemo.includeDetail === includeDetail
+    && renderCourseRowsTableMemo.scope === scope
+    && shallowArrayMatches(inputRows, renderCourseRowsTableMemo.inputRows)
+    && shallowArrayMatches(state.data.courses, renderCourseRowsTableMemo.stateCourses)
+    && shallowArrayMatches(state.data.scheduleDetail, renderCourseRowsTableMemo.stateDetails)) {
+    return renderCourseRowsTableMemo.html;
+  }
   const courses = normalizedScheduleCourses(rows);
   const availability = courseFieldAvailability(courses, scope);
   const detailHeader = includeDetail ? "<th>原始时间地点</th>" : "";
   const assessmentHeader = availability.assessment ? "<th>考核方式</th>" : "";
   const requirementHeader = availability.requirement ? "<th>课程性质</th>" : "";
   const categoryHeader = availability.category ? "<th>课程类别</th>" : "";
-  const body = courses.map((course) => {
+  const bodyRows = new Array(courses.length);
+  const mobileRows = new Array(courses.length);
+  for (let ci = 0; ci < courses.length; ci += 1) {
+    const course = courses[ci];
     const arrangements = courseArrangementRows(course, scope);
-    const arrangementList = arrangements.map((arrangement, index) => {
-      const clockText = extractClockText(arrangement.time) || localScheduleClockText(arrangement);
-      const scheduleText = [arrangement.weeks, arrangement.weekday, courseSectionLabel(arrangement), clockText].filter(Boolean).join(" · ") || "排课信息待识别";
-      const arrangementLocation = courseLocationText(arrangement);
-      const metaText = [arrangement.teacher && `教师：${arrangement.teacher}`, arrangementLocation && `地点：${arrangementLocation}`].filter(Boolean).join(" · ") || "教师、地点待识别";
-      const action = courseActionAttributes(arrangement, scope) || `type="button"`;
-      return `<li><button class="course-arrangement-item" ${action} title="查看第${index + 1}条排课详情"><span class="course-arrangement-summary">${escapeHtml(scheduleText)}</span><small class="course-arrangement-meta">${escapeHtml(metaText)}</small></button></li>`;
-    }).join("");
     const courseAction = courseActionAttributes(course, scope) || `type="button"`;
+    const escName = escapeHtml(course.name);
+    const escCode = escapeHtml(course.code || course.catalogCode || "—");
+    const desktopItems = new Array(arrangements.length);
+    const mobileItems = new Array(arrangements.length);
+    for (let index = 0; index < arrangements.length; index += 1) {
+      const arrangement = arrangements[index];
+      const clockText = extractClockText(arrangement.time) || (arrangement.source === "local" ? localScheduleClockText(arrangement) : "");
+      const sectionLabel = courseSectionLabel(arrangement);
+      const arrangementLocation = courseLocationText(arrangement);
+      const scheduleText = joinNonEmpty(" · ", arrangement.weeks, arrangement.weekday, sectionLabel, clockText) || "排课信息待识别";
+      const metaText = joinNonEmpty(" · ", arrangement.teacher && `教师：${arrangement.teacher}`, arrangementLocation && `地点：${arrangementLocation}`) || "教师、地点待识别";
+      const action = courseActionAttributes(arrangement, scope) || `type="button"`;
+      desktopItems[index] = `<li><button class="course-arrangement-item" ${action} title="查看第${index + 1}条排课详情"><span class="course-arrangement-summary">${escapeHtml(scheduleText)}</span><small class="course-arrangement-meta">${escapeHtml(metaText)}</small></button></li>`;
+      const weekText = arrangement.weeks || "周次待识别";
+      const weekdayText = arrangement.weekday || "星期待识别";
+      const timingText = joinNonEmpty(" · ", weekdayText, sectionLabel) || "上课时间待识别";
+      const mobileMetaText = `${arrangement.teacher || "教师待识别"} · ${arrangementLocation || "地点待识别"}`;
+      const unresolved = sectionLabel === "节次待识别" || (!arrangement.weekday && !clockText);
+      mobileItems[index] = `<li><button class="course-arrangement-item${unresolved ? " is-unresolved" : ""}" ${action} title="查看第${index + 1}条排课详情"><span class="course-arrangement-summary"><span class="course-arrangement-week">${escapeHtml(weekText)}</span><span class="course-arrangement-slot">${escapeHtml(timingText)}</span>${clockText ? `<time class="course-arrangement-clock">${escapeHtml(clockText)}</time>` : ""}</span><small class="course-arrangement-meta">${escapeHtml(mobileMetaText)}</small></button></li>`;
+    }
     const categoryCell = availability.category ? `<td>${escapeHtml(courseCategoryValue(course) || "—")}</td>` : "";
     const assessmentCell = availability.assessment ? `<td>${escapeHtml(courseAssessmentValue(course) || "—")}</td>` : "";
     const requirementCell = availability.requirement ? `<td>${escapeHtml(courseRequirementValue(course) || "—")}</td>` : "";
-    return `<tr><td class="primary-cell"><button class="course-mobile-heading" ${courseAction} title="查看课程详情">${escapeHtml(course.name)}</button></td><td>${escapeHtml(course.code || course.catalogCode || "—")}</td><td class="course-arrangements-cell">${arrangements.length > 1 ? `<span class="course-arrangement-count">${arrangements.length} 条上课安排</span>` : ""}<ul class="course-arrangement-list">${arrangementList}</ul></td>${categoryCell}${assessmentCell}${requirementCell}${includeDetail ? `<td>${escapeHtml(courseDisplayDetailText(course) || "—")}</td>` : ""}</tr>`;
-  }).join("");
-  const mobile = courses.map((course) => {
-    const arrangements = courseArrangementRows(course, scope);
-    const action = courseActionAttributes(course, scope) || `type="button"`;
-    const arrangementList = arrangements.map((arrangement, index) => courseMobileArrangementMarkup(arrangement, index, scope)).join("");
+    bodyRows[ci] = `<tr><td class="primary-cell"><button class="course-mobile-heading" ${courseAction} title="查看课程详情">${escName}</button></td><td>${escCode}</td><td class="course-arrangements-cell">${arrangements.length > 1 ? `<span class="course-arrangement-count">${arrangements.length} 条上课安排</span>` : ""}<ul class="course-arrangement-list">${desktopItems.join("")}</ul></td>${categoryCell}${assessmentCell}${requirementCell}${includeDetail ? `<td>${escapeHtml(courseDisplayDetailText(course) || "—")}</td>` : ""}</tr>`;
     const arrangementLabel = arrangements.length ? `${arrangements.length} 条安排` : "待排课";
-    return `<article class="course-mobile-row course-mobile-standalone"><div class="course-mobile-group-head"><button class="course-mobile-heading" ${action} title="点击查看课程详情"><strong>${escapeHtml(course.name)}</strong><small>${escapeHtml(course.code || course.catalogCode || "无课程号")}</small></button><span class="course-arrangement-count">${escapeHtml(arrangementLabel)}</span></div><ul class="course-arrangement-list">${arrangementList}</ul></article>`;
-  }).join("");
-  return `<div class="table-wrap course-desktop-table"><table><thead><tr><th>课程</th><th>课程号</th><th>上课安排</th>${categoryHeader}${assessmentHeader}${requirementHeader}${detailHeader}</tr></thead><tbody>${body}</tbody></table></div><div class="course-mobile-list">${mobile}</div>`;
+    mobileRows[ci] = `<article class="course-mobile-row course-mobile-standalone"><div class="course-mobile-group-head"><button class="course-mobile-heading" ${courseAction} title="点击查看课程详情"><strong>${escName}</strong><small>${escapeHtml(course.code || course.catalogCode || "无课程号")}</small></button><span class="course-arrangement-count">${escapeHtml(arrangementLabel)}</span></div><ul class="course-arrangement-list">${mobileItems.join("")}</ul></article>`;
+  }
+  const html = `<div class="table-wrap course-desktop-table"><table><thead><tr><th>课程</th><th>课程号</th><th>上课安排</th>${categoryHeader}${assessmentHeader}${requirementHeader}${detailHeader}</tr></thead><tbody>${bodyRows.join("")}</tbody></table></div><div class="course-mobile-list">${mobileRows.join("")}</div>`;
+  if (scope === "personal") {
+    renderCourseRowsTableMemo = {
+      includeDetail,
+      scope,
+      inputRows: inputRows.slice(),
+      stateCourses: Array.isArray(state.data.courses) ? state.data.courses.slice() : state.data.courses,
+      stateDetails: Array.isArray(state.data.scheduleDetail) ? state.data.scheduleDetail.slice() : state.data.scheduleDetail,
+      html
+    };
+  }
+  return html;
 }
 
 function renderCourseTransferToolbar(scope, rows = []) {
@@ -10118,7 +14437,8 @@ function renderSelectableCourseRowsTable(rows, includeDetail = false, scope = "a
   const assessmentHeader = availability.assessment ? "<th>考核方式</th>" : "";
   const requirementHeader = availability.requirement ? "<th>课程性质</th>" : "";
   const categoryHeader = availability.category ? "<th>课程类别</th>" : "";
-  const body = sortCourseTransferRecords(records, scope).map((record) => {
+  const sortedRecords = sortCourseTransferRecords(records, scope);
+  const body = sortedRecords.map((record) => {
     const course = record.course;
     const key = courseTransferKey(scope, record.index);
     const checked = active && selectedKeys.has(key);
@@ -10130,7 +14450,7 @@ function renderSelectableCourseRowsTable(rows, includeDetail = false, scope = "a
     const selectCell = active ? `<td class="course-select-column"><input type="checkbox" data-action="toggle-course-selection" data-course-selection="true" data-course-transfer-scope="${scope}" data-course-transfer-key="${escapeHtml(key)}" aria-label="选择${escapeHtml(course.name || "课程")}" ${checked ? "checked" : ""} /></td>` : "";
     return `<tr class="clickable-row" ${courseDataAttributes(course, scope)} title="点击查看课程详情">${selectCell}<td class="primary-cell">${escapeHtml(course.name)}</td><td>${escapeHtml(course.code || course.catalogCode || "—")}</td><td>${escapeHtml(course.weeks || "—")}</td><td>${escapeHtml(course.weekday || "—")}</td><td>${escapeHtml(sectionText)}</td><td>${escapeHtml(course.teacher || "—")}</td><td>${escapeHtml(courseLocationText(course) || "—")}</td>${categoryCell}${assessmentCell}${requirementCell}${includeDetail ? `<td>${escapeHtml(courseDisplayDetailText(course) || "—")}</td>` : ""}</tr>`;
   }).join("");
-  const mobile = sortCourseTransferRecords(records, scope).map((record) => {
+  const mobile = sortedRecords.map((record) => {
     const course = record.course;
     const key = courseTransferKey(scope, record.index);
     const checked = active && selectedKeys.has(key);
@@ -10170,7 +14490,7 @@ function renderCourseTransferModal() {
   const content = isExport
     ? `<div class="course-transfer-format-note"><strong>已选择课程</strong><span>${escapeHtml(`${JSON.parse(transfer.exportText || "{}")?.courses?.length || 0} 门 · 可直接复制或保存`)}</span></div><textarea id="courseTransferExportText" class="course-transfer-textarea" readonly>${escapeHtml(transfer.exportText)}</textarea><div class="course-transfer-modal-actions"><button class="button button-primary" type="button" data-action="copy-course-export">复制标准文本</button><button class="button button-ghost" type="button" data-action="download-course-export">保存为 .json</button></div>`
     : `<div class="course-transfer-format-note"><strong>当前比较对象</strong><span>${escapeHtml(`${currentAllScheduleLabel()} · ${currentAllScheduleCourses().length} 条课程记录`)}</span></div><textarea id="courseImportText" class="course-transfer-textarea" placeholder="请粘贴课程信息导出文本…">${escapeHtml(transfer.text)}</textarea><p class="muted course-transfer-modal-hint">支持本插件导出的 neu-course-selection/v1，也支持直接粘贴 courses 数组或 JSON 数组。不会把导入文本上传到任何服务器。</p>${renderCourseTransferCollisionResult(transfer.result)}<div class="course-transfer-modal-actions"><button class="button button-primary" type="button" data-action="analyze-course-import">开始分析撞课</button></div>`;
-  return `<div class="modal-backdrop" role="presentation"><section class="detail-modal course-transfer-modal" role="dialog" aria-modal="true" aria-label="${escapeHtml(title)}"><div class="detail-modal-head"><div><p class="eyebrow">COURSE TRANSFER</p><h3>${escapeHtml(title)}</h3><p class="muted">${escapeHtml(copy)}</p></div><button class="button button-ghost detail-modal-close" type="button" data-action="close-course-transfer">关闭</button></div>${transfer.error ? `<div class="error-card course-transfer-message"><p>${escapeHtml(transfer.error)}</p></div>` : ""}${transfer.notice ? `<div class="notice is-success course-transfer-message">${escapeHtml(transfer.notice)}</div>` : ""}${content}<div class="schedule-export-actions"><button class="button button-ghost" type="button" data-action="close-course-transfer">关闭</button></div></section></div>`;
+  return `<div class="modal-backdrop" role="presentation"><section class="detail-modal course-transfer-modal" role="dialog" aria-modal="true" aria-label="${escapeHtml(title)}">${SHEET_HANDLE_MARKUP}<div class="detail-modal-head"><div><p class="eyebrow">COURSE TRANSFER</p><h3>${escapeHtml(title)}</h3><p class="muted">${escapeHtml(copy)}</p></div><button class="button button-ghost detail-modal-close" type="button" data-action="close-course-transfer">关闭</button></div>${transfer.error ? `<div class="error-card course-transfer-message"><p>${escapeHtml(transfer.error)}</p></div>` : ""}${transfer.notice ? `<div class="notice is-success course-transfer-message">${escapeHtml(transfer.notice)}</div>` : ""}${content}<div class="schedule-export-actions"><button class="button button-ghost" type="button" data-action="close-course-transfer">关闭</button></div></section></div>`;
 }
 
 function clearCourseTransferModal() {
@@ -10257,7 +14577,7 @@ function analyzeCourseImport() {
 
 function renderScheduleDisplayControls() {
   const mode = state.scheduleDisplay.personal === "week" ? "week" : "days";
-  return `<div class="schedule-display-switch" role="group" aria-label="课表视图"><button class="button button-small ${mode === "days" ? "button-primary" : "button-ghost"}" type="button" data-action="schedule-days" aria-pressed="${mode === "days"}">今天 / 明天</button><button class="button button-small ${mode === "week" ? "button-primary" : "button-ghost"}" type="button" data-action="schedule-week" aria-pressed="${mode === "week"}">周表</button></div>`;
+  return `<div class="schedule-display-switch kokonut-segmented" data-seg-key="personal-display" role="group" aria-label="课表视图"><button class="button button-small ${mode === "days" ? "button-primary is-active" : "button-ghost"}" type="button" data-action="schedule-days" aria-pressed="${mode === "days"}">今天 / 明天</button><button class="button button-small ${mode === "week" ? "button-primary is-active" : "button-ghost"}" type="button" data-action="schedule-week" aria-pressed="${mode === "week"}">周表</button></div>`;
 }
 
 function allRowFields(row) {
@@ -10592,23 +14912,63 @@ function curriculumProgressOverviewMarkup(plan, progressMap = curriculumProgress
       : "";
   const failedMarkup = meta.failedTermCount ? `<p class="curriculum-progress-warning"><strong>成绩读取不完整</strong><span>有 ${meta.failedTermCount} 个学期成绩读取失败，请先刷新成绩页，避免把未读取课程误判为未完成。</span></p>` : "";
   const compositionItem = (label, earned, target) => `<div class="curriculum-composition-item"><span>${escapeHtml(label)}</span><strong>${escapeHtml(formatCurriculumCredit(earned))}${target > 0 ? ` / ${escapeHtml(formatCurriculumCredit(target))}` : ""} 学分</strong><small>${target > 0 ? "已获 / 要求" : "已获得"}</small></div>`;
-  return `<section class="panel curriculum-progress-panel"><div class="curriculum-progress-head"><div><h3>毕业进度</h3><p class="muted">${escapeHtml(categoryNote)}；${escapeHtml(coverageText)}。</p></div><span class="curriculum-progress-coverage">${escapeHtml(coverageText)}</span></div><div class="curriculum-progress-total"><strong>${escapeHtml(formatCurriculumCredit(earnedCredits))}</strong><span> / ${escapeHtml(formatCurriculumCredit(targetCredits))} 学分</span><em>${Math.round(percent)}%</em></div><div class="curriculum-progress-bar" role="progressbar" aria-valuenow="${Math.round(percent)}" aria-valuemin="0" aria-valuemax="100" aria-label="毕业学分进度"><span style="width:${percent.toFixed(1)}%"></span></div><div class="curriculum-progress-grid"><div class="curriculum-progress-card curriculum-progress-card-earned"><span>已获得</span><strong>${escapeHtml(formatCurriculumCredit(earnedCredits))}</strong><small>培养方案学分</small></div><div class="curriculum-progress-card curriculum-progress-card-remaining"><span>剩余</span><strong>${escapeHtml(formatCurriculumCredit(remainingCredits))}</strong><small>达到最低要求</small></div><div class="curriculum-progress-card"><span>已完成课程</span><strong>${escapeHtml(`${earnedRecords.length} / ${records.length}`)}</strong><small>按已通过成绩匹配</small></div><div class="curriculum-progress-card"><span>课组</span><strong>${escapeHtml(state.curriculum.groups.length)}</strong><small>当前方案层级</small></div></div><div class="curriculum-credit-composition"><div class="curriculum-credit-composition-head"><strong>学分构成</strong><span>只展示已有数据，不改变原系统判定</span></div><div class="curriculum-composition-grid">${compositionItem("必修", requiredCredits, requiredTarget)}${compositionItem("选修", electiveCredits, electiveTarget)}<div class="curriculum-composition-item"><span>方案最低要求</span><strong>${escapeHtml(formatCurriculumCredit(targetCredits))} 学分</strong><small>原系统方案字段</small></div></div></div>${remainingMarkup}${failedMarkup}</section>`;
+  const totalCirc = (2 * Math.PI * 48).toFixed(2);
+  const reqCirc = (2 * Math.PI * 36).toFixed(2);
+  const elecCirc = (2 * Math.PI * 24).toFixed(2);
+  const totalRatio = targetCredits && targetCredits > 0 ? Math.min(1, Math.max(0, earnedCredits / targetCredits)) : 0;
+  const reqRatio = requiredTarget && requiredTarget > 0 ? Math.min(1, Math.max(0, requiredCredits / requiredTarget)) : 0;
+  const elecRatio = electiveTarget && electiveTarget > 0 ? Math.min(1, Math.max(0, electiveCredits / electiveTarget)) : 0;
+  const ringOffset = (circ, ratio) => (Number(circ) * (1 - ratio)).toFixed(2);
+  const animateRings = interfaceMotionEnabled();
+  const activityCardMarkup = `<div class="curriculum-activity-card"><svg class="activity-ring-svg" viewBox="0 0 116 116" aria-hidden="true"><circle class="activity-ring-track" cx="58" cy="58" r="48"/><circle class="activity-ring-progress" data-ring="total" cx="58" cy="58" r="48" stroke-dasharray="${totalCirc}" stroke-dashoffset="${animateRings ? totalCirc : ringOffset(totalCirc, totalRatio)}" data-target-offset="${ringOffset(totalCirc, totalRatio)}"/><circle class="activity-ring-track" cx="58" cy="58" r="36"/><circle class="activity-ring-progress" data-ring="required" cx="58" cy="58" r="36" stroke-dasharray="${reqCirc}" stroke-dashoffset="${animateRings ? reqCirc : ringOffset(reqCirc, reqRatio)}" data-target-offset="${ringOffset(reqCirc, reqRatio)}"/><circle class="activity-ring-track" cx="58" cy="58" r="24"/><circle class="activity-ring-progress" data-ring="elective" cx="58" cy="58" r="24" stroke-dasharray="${elecCirc}" stroke-dashoffset="${animateRings ? elecCirc : ringOffset(elecCirc, elecRatio)}" data-target-offset="${ringOffset(elecCirc, elecRatio)}"/></svg><div class="activity-ring-legend"><div class="activity-ring-legend-item" data-ring="total" tabindex="0"><span>总学分进度</span><strong>${escapeHtml(formatCurriculumCredit(earnedCredits))}${targetCredits > 0 ? ` / ${escapeHtml(formatCurriculumCredit(targetCredits))}` : ""} · ${Math.round(totalRatio * 100)}%</strong></div><div class="activity-ring-legend-item" data-ring="required" tabindex="0"><span>必修学分</span><strong>${escapeHtml(formatCurriculumCredit(requiredCredits))}${requiredTarget > 0 ? ` / ${escapeHtml(formatCurriculumCredit(requiredTarget))}` : ""} · ${Math.round(reqRatio * 100)}%</strong></div><div class="activity-ring-legend-item" data-ring="elective" tabindex="0"><span>选修学分</span><strong>${escapeHtml(formatCurriculumCredit(electiveCredits))}${electiveTarget > 0 ? ` / ${escapeHtml(formatCurriculumCredit(electiveTarget))}` : ""} · ${Math.round(elecRatio * 100)}%</strong></div></div></div>`;
+  return `<section class="panel curriculum-progress-panel"><div class="curriculum-progress-head"><div><h3>毕业进度</h3><p class="muted">${escapeHtml(categoryNote)}。</p></div><span class="curriculum-progress-coverage">${escapeHtml(coverageText)}</span></div><div class="curriculum-progress-total"><strong>${escapeHtml(formatCurriculumCredit(earnedCredits))}</strong><span> / ${escapeHtml(formatCurriculumCredit(targetCredits))} 学分</span><em>${Math.round(percent)}%</em></div><div class="curriculum-progress-bar" role="progressbar" aria-valuenow="${Math.round(percent)}" aria-valuemin="0" aria-valuemax="100" aria-label="毕业学分进度"><span style="width:${percent.toFixed(1)}%"></span></div>${activityCardMarkup}<div class="curriculum-progress-grid"><div class="curriculum-progress-card curriculum-progress-card-earned"><span>已获得</span><strong>${renderRollingNumberMarkup(formatCurriculumCredit(earnedCredits))}</strong><small>培养方案学分</small></div><div class="curriculum-progress-card curriculum-progress-card-remaining"><span>剩余</span><strong>${renderRollingNumberMarkup(formatCurriculumCredit(remainingCredits))}</strong><small>达到最低要求</small></div><div class="curriculum-progress-card"><span>已完成课程</span><strong>${renderRollingNumberMarkup(`${earnedRecords.length}/${records.length}`)}</strong><small>按已通过成绩匹配</small></div><div class="curriculum-progress-card"><span>课组</span><strong>${renderRollingNumberMarkup(state.curriculum.groups.length)}</strong><small>当前方案层级</small></div></div><div class="curriculum-credit-composition"><div class="curriculum-credit-composition-head"><strong>学分构成</strong><span>只展示已有数据，不改变原系统判定</span></div><div class="curriculum-composition-grid">${compositionItem("必修", requiredCredits, requiredTarget)}${compositionItem("选修", electiveCredits, electiveTarget)}<div class="curriculum-composition-item"><span>方案最低要求</span><strong>${escapeHtml(formatCurriculumCredit(targetCredits))} 学分</strong><small>原系统方案字段</small></div></div></div>${remainingMarkup}${failedMarkup}</section>`;
+}
+
+function setAllScheduleTypeCode(nextTypeCode) {
+  allScheduleRequestSequence += 1;
+  allScheduleDetailRequestSequence += 1;
+  state.allRetrying = false;
+  state.allTypeCode = String(nextTypeCode || "");
+  state.allRows = [];
+  state.allPage = 1;
+  state.allDetail = null;
+  state.courseTransfer.selectionMode = false;
+  state.courseTransfer.selectionScope = "";
+  state.courseTransfer.selectedKeys.clear();
+  clearCourseTransferModal();
+  state.scheduleWeek["all-detail"] = "all";
+  state.scheduleWeekTransition["all-detail"] = "";
+  scheduleGridGesture = null;
+  scheduleGridEdgeArm = null;
+  state.selectedCourse = null;
+  state.allError = "";
+  state.allPendingMessage = "";
+  requestStaggerReveal();
+  render();
 }
 
 function renderAll() {
   const orderedTypes = [...state.scheduleTypes].sort((a, b) => Number(scheduleTypeKind(b) === "class") - Number(scheduleTypeKind(a) === "class"));
-  const options = orderedTypes.map((type) => `<option value="${escapeHtml(type.code)}">${escapeHtml(type.name)}</option>`).join("");
+  const activeTypeCode = state.allTypeCode || orderedTypes[0]?.code || "";
+  const options = orderedTypes.map((type) => `<option value="${escapeHtml(type.code)}" ${type.code === activeTypeCode ? "selected" : ""}>${escapeHtml(type.name)}</option>`).join("");
+  const useSegmented = orderedTypes.length > 1 && orderedTypes.length <= 5;
+  const segmentedTabs = useSegmented
+    ? `<div class="all-mode-tabs kokonut-segmented" data-seg-key="all-mode" role="tablist" aria-label="查询类型">${orderedTypes.map((type) => {
+      const active = type.code === activeTypeCode;
+      return `<button class="button button-small ${active ? "button-primary is-active" : "button-ghost"}" type="button" role="tab" aria-selected="${active}" data-action="select-all-mode" data-all-type-code="${escapeHtml(type.code)}">${escapeHtml(type.name)}</button>`;
+    }).join("")}</div>`
+    : "";
   const classMode = isClassScheduleType();
   const filterFields = classMode
-    ? `<label>班级代码<input id="allCode" value="${escapeHtml(state.filters.allCode)}" placeholder="如 13022601" /></label><label>班级名称<input id="allName" value="${escapeHtml(state.filters.allName)}" placeholder="如 自动化" /></label>`
-    : `<label>关键词<input id="allKeyword" value="${escapeHtml(state.filters.allKeyword)}" placeholder="代码、名称、教师或教室" /></label>`;
+    ? `<label>班级代码${wrapSearchInputMarkup(`<input id="allCode" value="${escapeHtml(state.filters.allCode)}" placeholder="如 13022601" />`, Boolean(String(state.filters.allCode || "").trim()))}</label><label>班级名称${wrapSearchInputMarkup(`<input id="allName" value="${escapeHtml(state.filters.allName)}" placeholder="如 自动化" />`, Boolean(String(state.filters.allName || "").trim()))}</label>`
+    : `<label>关键词${wrapSearchInputMarkup(`<input id="allKeyword" value="${escapeHtml(state.filters.allKeyword)}" placeholder="代码、名称、教师或教室" />`, Boolean(String(state.filters.allKeyword || "").trim()))}</label>`;
   const allTermOptions = state.allTerms.length
     ? state.allTerms.map((term) => `<option value="${escapeHtml(term.code)}">${escapeHtml(term.name)}</option>`).join("")
     : `<option value="">正在读取学期…</option>`;
   const permissionHint = state.allScheduleHiddenTypes.length
     ? `<p class="muted all-schedule-permission-hint">原系统当前开放：${escapeHtml(state.scheduleTypes.map((type) => type.name).join("、"))}。其他类型没有查询权限，已按原系统规则隐藏。</p>`
     : "";
-  return `<div>${sectionHeading("全校课表", "")}<div class="all-query-toolbar"><div class="all-query-context"><label>学期<select id="allTermSelect" ${state.allTerms.length ? "" : "disabled"}>${allTermOptions}</select></label><label>查询类型<select id="allMode">${options}</select></label></div><div class="inline-form">${filterFields}<button class="button button-primary" type="button" data-action="search-all">查询</button></div></div>${state.allTermError ? `<p class="muted">${escapeHtml(state.allTermError)}</p>` : ""}${state.scheduleTypeError ? `<p class="muted">${escapeHtml(state.scheduleTypeError)}</p>` : ""}${permissionHint}<div class="panel all-results-panel">${renderAllRows()}</div>${renderAllDetail()}${renderAllUtilities()}${renderCourseTransferModal()}</div>`;
+  return `<div>${sectionHeading("全校课表", "")}<div class="all-query-toolbar"><div class="all-query-context"><label>学期<select id="allTermSelect" ${state.allTerms.length ? "" : "disabled"}>${allTermOptions}</select></label><label class="${useSegmented ? "all-mode-select-field" : ""}"><span>查询类型</span>${segmentedTabs}<select id="allMode"${useSegmented ? ' class="sr-only" tabindex="-1" aria-hidden="true"' : ""}>${options}</select></label></div><div class="inline-form">${filterFields}<button class="button button-primary" type="button" data-action="search-all">查询</button></div></div>${state.allTermError ? `<p class="muted">${escapeHtml(state.allTermError)}</p>` : ""}${state.scheduleTypeError ? `<p class="muted">${escapeHtml(state.scheduleTypeError)}</p>` : ""}${permissionHint}<div class="panel all-results-panel">${renderAllRows()}</div>${renderAllDetail()}${renderAllUtilities()}${renderCourseTransferModal()}</div>`;
 }
 
 function renderAllUtilities() {
@@ -10651,17 +15011,93 @@ function androidSessionDisplay() {
     count: kind === "loading" && !login.phase && login.syncTotal ? `${login.syncCompleted || 0} / ${login.syncTotal}` : ""};
 }
 
+function computeAndroidSessionSteps(login, kind) {
+  const status = String(login?.status || "");
+  const phase = String(login?.phase || "");
+  const hasCache = Boolean(state.personalCache?.available);
+  const completed = Number(login?.syncCompleted || 0);
+  const total = Number(login?.syncTotal || 0);
+  const syncCountText = total > 0 ? `${completed}/${total}` : "";
+  const isWaiting = kind === "waiting" || phase === "waiting";
+  const isError = kind === "error" || status === "failed";
+  const isAuthPhase = ["checking", "connecting", "submitting", "authenticating", "retrying"].includes(status)
+    || ["connecting", "submitting", "authenticating"].includes(phase);
+  let activeIndex = 0;
+  let steps;
+  if (kind === "ready") {
+    activeIndex = 3;
+    steps = [
+      { key: "connect", label: "连接学校通道", state: "done", badge: "已连通" },
+      { key: "auth", label: "统一身份认证", state: "done", badge: "已通过" },
+      { key: "sync", label: "同步教务数据", state: "done", badge: syncCountText || "已完成" },
+      { key: "ready", label: "本机数据就绪", state: "done", badge: "最新" }
+    ];
+  } else if (isWaiting) {
+    activeIndex = 1;
+    steps = [
+      { key: "connect", label: "连接学校通道", state: "done", badge: "已连通" },
+      { key: "auth", label: "统一身份认证", state: "waiting", badge: "待验证" },
+      { key: "sync", label: "同步教务数据", state: "pending", badge: "等待中" },
+      { key: "ready", label: "本机数据就绪", state: hasCache ? "done" : "pending", badge: hasCache ? "已缓存" : "待就绪" }
+    ];
+  } else if (isError) {
+    activeIndex = 1;
+    steps = [
+      { key: "connect", label: "连接学校通道", state: "done", badge: "已尝试" },
+      { key: "auth", label: "统一身份认证", state: "error", badge: "需登录" },
+      { key: "sync", label: "同步教务数据", state: "pending", badge: "暂停" },
+      { key: "ready", label: "本机数据就绪", state: hasCache ? "done" : "pending", badge: hasCache ? "保留缓存" : "未就绪" }
+    ];
+  } else if (status === "checking" || phase === "connecting") {
+    activeIndex = 0;
+    steps = [
+      { key: "connect", label: "连接学校通道", state: "active", badge: "探测中" },
+      { key: "auth", label: "统一身份认证", state: "pending", badge: "待确认" },
+      { key: "sync", label: "同步教务数据", state: "pending", badge: "待同步" },
+      { key: "ready", label: "本机数据就绪", state: hasCache ? "done" : "pending", badge: hasCache ? "已缓存" : "待就绪" }
+    ];
+  } else if (isAuthPhase) {
+    activeIndex = 1;
+    steps = [
+      { key: "connect", label: "连接学校通道", state: "done", badge: "已连通" },
+      { key: "auth", label: "统一身份认证", state: "active", badge: "认证中" },
+      { key: "sync", label: "同步教务数据", state: "pending", badge: "排队中" },
+      { key: "ready", label: "本机数据就绪", state: hasCache ? "done" : "pending", badge: hasCache ? "已缓存" : "待就绪" }
+    ];
+  } else if (kind === "loading" || status === "success" || state.loading) {
+    activeIndex = 2;
+    steps = [
+      { key: "connect", label: "连接学校通道", state: "done", badge: "已连通" },
+      { key: "auth", label: "统一身份认证", state: "done", badge: "已通过" },
+      { key: "sync", label: "同步教务数据", state: "active", badge: syncCountText || "拉取中" },
+      { key: "ready", label: "本机数据就绪", state: hasCache ? "done" : "pending", badge: hasCache ? "已缓存" : "即将完成" }
+    ];
+  } else {
+    activeIndex = hasCache ? 3 : 0;
+    steps = [
+      { key: "connect", label: "连接学校通道", state: status === "probe" ? "waiting" : "pending", badge: status === "probe" ? "离线" : "待连接" },
+      { key: "auth", label: "统一身份认证", state: state.fatalError ? "error" : "pending", badge: state.fatalError ? "待登录" : "待确认" },
+      { key: "sync", label: "同步教务数据", state: "pending", badge: "待刷新" },
+      { key: "ready", label: "本机数据就绪", state: hasCache ? "done" : "pending", badge: hasCache ? "本地缓存" : "等待数据" }
+    ];
+  }
+  const railProgress = kind === "ready" ? 1 : Math.max(0.08, Math.min(1, activeIndex / 3));
+  return { steps, activeIndex, railProgress };
+}
+
 function renderAndroidLoginEntry() {
   if (!IS_ANDROID_APP) return "";
   const display = androidSessionDisplay();
-  return `<section class="android-login-entry" data-session-kind="${display.kind}" aria-label="教务连接与登录状态"><div class="android-session-head"><span class="android-session-mark" aria-hidden="true"></span><strong data-session-title>${escapeHtml(display.title)}</strong><span data-session-count>${escapeHtml(display.count)}</span></div><p class="android-session-progress" data-session-progress role="status" aria-live="polite" aria-atomic="true" title="${escapeHtml(display.detail)}">${escapeHtml(display.detail)}</p><div class="android-session-footer"><small data-session-meta>${escapeHtml(display.meta)}</small><div class="android-login-entry-actions"><button class="button button-ghost button-small" type="button" data-action="copy-login-diagnostics" aria-label="复制登录诊断">诊断</button><button class="button button-soft button-small" type="button" data-action="open-portal">登录方式</button></div></div></section>`;
+  const { steps, activeIndex, railProgress } = computeAndroidSessionSteps(state.androidLogin, display.kind);
+  const stepsMarkup = steps.map((step, index) => `<div class="session-step" data-session-step="${index}" data-step-state="${step.state}"><span class="session-step-node" aria-hidden="true"><svg class="session-step-check" width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"><path d="M5 13l4 4L19 7"/></svg><span class="session-step-dot"></span></span><span class="session-step-label">${escapeHtml(step.label)}</span><span class="session-step-badge" data-session-step-badge>${escapeHtml(step.badge)}</span></div>`).join("");
+  return `<section class="android-login-entry" data-session-kind="${display.kind}" data-session-active-step="${activeIndex}" aria-label="教务连接与登录状态"><div class="android-session-head"><span class="android-session-mark" aria-hidden="true"></span><strong data-session-title>${escapeHtml(display.title)}</strong><span class="android-session-count" data-session-count>${escapeHtml(display.count)}</span></div><div class="android-session-stepper" data-session-stepper style="--session-rail-progress: ${railProgress.toFixed(3)}" aria-hidden="true"><div class="session-rail-track"><div class="session-rail-fill"></div></div>${stepsMarkup}</div><p class="android-session-progress" data-session-progress role="status" aria-live="polite" aria-atomic="true" title="${escapeHtml(display.detail)}">${escapeHtml(display.detail)}</p><div class="android-session-footer"><small data-session-meta>${escapeHtml(display.meta)}</small><div class="android-login-entry-actions"><button class="button button-ghost button-small" type="button" data-action="copy-login-diagnostics" aria-label="复制登录诊断">诊断</button><button class="button button-soft button-small" type="button" data-action="open-portal">登录方式</button></div></div></section>`;
 }
 
 function syncAndroidLoginEntry() {
   if (!IS_ANDROID_APP || typeof document === "undefined") return;
   const slot = document.getElementById("androidSessionSlot");
   if (!slot) return;
-  slot.hidden = !["overview", "personal", "scores", "exams"].includes(state.view);
+  slot.hidden = state.view !== "overview";
   if (slot.hidden) return;
   // The slot is a sibling of the changing page. Keep its nodes and dimensions
   // through login recovery, data refreshes and changes between primary pages.
@@ -10669,7 +15105,20 @@ function syncAndroidLoginEntry() {
   const display = androidSessionDisplay();
   const card = slot.querySelector(".android-login-entry");
   if (!card) return;
+  const { steps, activeIndex, railProgress } = computeAndroidSessionSteps(state.androidLogin, display.kind);
   card.dataset.sessionKind = display.kind;
+  card.dataset.sessionActiveStep = String(activeIndex);
+  const stepper = slot.querySelector?.("[data-session-stepper]");
+  stepper?.style?.setProperty?.("--session-rail-progress", railProgress.toFixed(3));
+  const stepNodes = slot.querySelectorAll?.("[data-session-step]");
+  if (stepNodes?.length) {
+    for (let i = 0; i < steps.length && i < stepNodes.length; i += 1) {
+      const node = stepNodes[i];
+      if (node.dataset) node.dataset.stepState = steps[i].state;
+      const badgeEl = node.querySelector?.("[data-session-step-badge]");
+      if (badgeEl && badgeEl.textContent !== steps[i].badge) badgeEl.textContent = steps[i].badge;
+    }
+  }
   for (const [key, value] of [["title", display.title], ["progress", display.detail], ["meta", display.meta], ["count", display.count]]) {
     const node = slot.querySelector(`[data-session-${key}]`);
     if (!node || node.textContent === value) continue;
@@ -10678,7 +15127,7 @@ function syncAndroidLoginEntry() {
       node.title = value;
       if (interfaceMotionEnabled() && node.animate) {
         node.getAnimations?.().forEach((animation) => animation.cancel());
-        node.animate([{opacity: .45, transform: "translateY(3px)"}, {opacity: 1, transform: "none"}], {duration: 180, easing: "ease-out"});
+        node.animate([{opacity: .45, transform: "translateY(3px)"}, {opacity: 1, transform: "none"}], {duration: 180, easing: "cubic-bezier(0.23, 1, 0.32, 1)"});
       }
     }
   }
@@ -10692,6 +15141,7 @@ function updateAndroidSyncProgress(message, completed = 0, total = 0) {
 }
 
 const MOBILE_NAV_VIEW_ALIASES = Object.freeze({
+  mooc: "settings",
   all: "settings",
   curriculum: "settings",
   "course-outline": "settings"
@@ -10807,7 +15257,7 @@ function animateRouteArrival(departure) {
     arrival.style.maxHeight = `${Math.max(1, departure.bottom - rect.top)}px`;
     transition.frames.push(requestAnimationFrame(() => {
       if (activeRouteTransition !== transition) return;
-      const options = { duration: 340, easing: "cubic-bezier(.22,1,.36,1)", fill: "both" };
+      const options = { duration: 340, easing: "cubic-bezier(0.23, 1, 0.32, 1)", fill: "both" };
       arrival.style.transform = "";
       transition.animations = [
         departure.departingBody.animate([{ transform: "translateX(0)" }, { transform: `translateX(${-distance}px)` }], options),
@@ -10831,6 +15281,7 @@ function refreshAfterRouteArrival(view) {
     transition.finished.then(() => refreshAfterRouteArrival(view));
     return;
   }
+  if (typeof hasFreshAcademicDataForCurrentTerm === "function" && hasFreshAcademicDataForCurrentTerm()) return;
   if (state.view === view && !state.loading) refresh();
 }
 
@@ -10876,7 +15327,7 @@ function animatePersonalScheduleView(departure, direction) {
   viewport.classList.add("is-switching");
   viewport.appendChild(departure.view);
   const distance = direction * rect.width;
-  const options = { duration: 320, easing: "cubic-bezier(.22,1,.36,1)", fill: "both" };
+  const options = { duration: 320, easing: "cubic-bezier(0.23, 1, 0.32, 1)", fill: "both" };
   const motion = { viewport, departure: departure.view, animations: [
     departure.view.animate([{ transform: `translateX(${departure.offset}px)` }, { transform: `translateX(${-distance}px)` }], options),
     arrival.animate([{ transform: `translateX(${distance}px)` }, { transform: "translateX(0)" }], options),
@@ -10904,10 +15355,11 @@ function cancelScheduleToolsMotion() {
   const motion = activeScheduleToolsMotion;
   activeScheduleToolsMotion = null;
   if (!motion) return;
+  motion.tools.open = state.personalUi.toolsOpen;
+  motion.tools.classList?.remove?.("is-closing");
   motion.animation.cancel();
   motion.body.classList.remove("is-expanding");
   motion.body.inert = false;
-  motion.tools.open = state.personalUi.toolsOpen;
 }
 
 function toggleScheduleTools(tools) {
@@ -10918,7 +15370,12 @@ function toggleScheduleTools(tools) {
   cancelScheduleToolsMotion();
   state.personalUi.toolsOpen = opening;
   tools.querySelector("summary")?.setAttribute("aria-expanded", String(opening));
-  if (!body?.animate || !interfaceMotionEnabled()) { tools.open = opening; return; }
+  if (!body?.animate || !interfaceMotionEnabled()) {
+    tools.classList?.remove?.("is-closing");
+    tools.open = opening;
+    return;
+  }
+  tools.classList?.toggle?.("is-closing", !opening);
   tools.open = true;
   syncScheduleToolsLayout();
   const targetHeight = opening ? body.getBoundingClientRect().height : 0;
@@ -10927,7 +15384,16 @@ function toggleScheduleTools(tools) {
   const animation = body.animate([
     { height: `${height}px`, opacity },
     { height: `${targetHeight}px`, opacity: opening ? 1 : 0 }
-  ], { duration: opening ? 280 : 220, easing: "cubic-bezier(.22,1,.36,1)", fill: "both" });
+  ], { duration: opening ? 280 : 220, easing: "cubic-bezier(0.23, 1, 0.32, 1)", fill: "both" });
+  const panel = body.querySelector?.(".schedule-tools-panel");
+  if (panel?.animate) {
+    panel.animate(
+      opening
+        ? [{ transform: "scale(0.95) translateY(-6px)", opacity: 0.35 }, { transform: "scale(1) translateY(0)", opacity: 1 }]
+        : [{ transform: "scale(1) translateY(0)", opacity: 1 }, { transform: "scale(0.96) translateY(-4px)", opacity: 0 }],
+      { duration: opening ? 260 : 180, easing: "cubic-bezier(0.23, 1, 0.32, 1)", fill: "none" }
+    );
+  }
   const motion = { tools, body, animation };
   activeScheduleToolsMotion = motion;
   animation.finished.then(() => {
@@ -10975,7 +15441,8 @@ let activeLiquidPress = null;
 function liquidControlForEvent(event) {
   const control = event.target?.closest?.(LIQUID_CONTROL_SELECTOR);
   return control && !control.disabled && control.getAttribute("aria-disabled") !== "true"
-    && !control.closest("[inert], .route-departure, .is-modal-exiting") ? control : null;
+    && !control.matches?.(".hold-button, .sheet-handle, .search-clear-btn, .uptime-bar, .slide-to-confirm, .slide-confirm-thumb, .mooc-ticket-stub")
+    && !control.closest("[inert], .route-departure, .is-modal-exiting, .slide-to-confirm") ? control : null;
 }
 
 function liquidRestShape() {
@@ -11011,8 +15478,8 @@ function wakeLiquidControlMotion(motion) {
     // Two substeps bound the spring even after a slow frame or tab suspension.
     const dt = Math.min(.032, Math.max(.001, motion.last ? (now - motion.last) / 1000 : 1 / 60)) / 2;
     motion.last = now;
-    const stiffness = motion.cancelled ? 360 : motion.pressed ? 340 : 260;
-    const damping = motion.cancelled ? 38 : motion.pressed ? 24 : 17;
+    const stiffness = motion.cancelled ? 420 : motion.pressed ? 380 : 300;
+    const damping = motion.cancelled ? 40 : motion.pressed ? 26 : 19;
     let settled = true;
     for (const key of Object.keys(motion.value)) {
       for (let i = 0; i < 2; i += 1) {
@@ -11084,12 +15551,12 @@ function updateLiquidPressShape(press, x, y) {
   const compact = control.matches(".icon-button, .mobile-nav-item, .settings-switch");
   const card = control.matches(LIQUID_CARD_SELECTOR);
   const shape = {
-    x: clamp(nx * (card ? 1.8 : 2.8) + dx * .2, card ? 6 : 7),
-    y: clamp(ny * 1.5 + dy * .17, 4),
-    sx: (compact ? 1.045 : card ? 1.018 : 1.03) - Math.abs(nx) * .01 + Math.abs(dx) * .00055,
-    sy: (compact ? .925 : card ? .97 : .945) + Math.abs(ny) * .008 + Math.abs(dy) * .0015,
-    rotate: clamp(-nx * (card ? .35 : .7) + dx * .035, 1.5),
-    skew: clamp(-ny * .65 + dx * .05, 1.6)
+    x: clamp(nx * (card ? 1.6 : 2.5) + dx * .18, card ? 5.5 : 6.5),
+    y: clamp(ny * 1.4 + dy * .15, 3.8),
+    sx: (compact ? 1.036 : card ? 1.015 : 1.024) - Math.abs(nx) * .009 + Math.abs(dx) * .0005,
+    sy: (compact ? .942 : card ? .976 : .956) + Math.abs(ny) * .007 + Math.abs(dy) * .0014,
+    rotate: clamp(-nx * (card ? .3 : .55) + dx * .03, 1.3),
+    skew: clamp(-ny * .5 + dx * .04, 1.4)
   };
   control.style.setProperty("--liquid-touch-x", `${Math.round(clamp(x - rect.left - rect.width / 2, rect.width / 2) + rect.width / 2)}px`);
   control.style.setProperty("--liquid-touch-y", `${Math.round(clamp(y - rect.top - rect.height / 2, rect.height / 2) + rect.height / 2)}px`);
@@ -11139,6 +15606,14 @@ function bindLiquidControls() {
   }, { passive: true });
   document.addEventListener?.("scroll", () => finishLiquidPress(true), { passive: true, capture: true });
   document.addEventListener?.("keydown", (event) => {
+    if (event.key === "Escape" && state.confirmDialog) {
+      cancelConfirmDialog();
+      return;
+    }
+    if (event.key === "Escape" && currentMoocReminder()) {
+      acknowledgeCurrentMoocReminder();
+      return;
+    }
     if (!event.repeat && ["Enter", " "].includes(event.key)) beginLiquidPress(event);
   });
   document.addEventListener?.("keyup", (event) => {
@@ -11160,11 +15635,15 @@ function animateModalDeparture(modal) {
   modal.inert = true;
   modal.style.pointerEvents = "none";
   document.body.appendChild(modal);
-  const animations = [modal.animate([{ opacity: 1 }, { opacity: 0 }], { duration: 200, easing: "ease-out", fill: "forwards" })];
+  const dragY = parseFloat(sheet?.style?.getPropertyValue?.("--drawer-drag-y") || "0") || 0;
+  const startOpacity = Number(modal.style?.getPropertyValue?.("--drawer-backdrop-opacity") || "1");
+  const animations = [modal.animate([{ opacity: Number.isFinite(startOpacity) ? startOpacity : 1 }, { opacity: 0 }], { duration: 200, easing: "ease-out", fill: "forwards" })];
   if (sheet?.animate) {
     const mobile = globalThis.matchMedia?.("(max-width: 899px)").matches;
-    animations.push(sheet.animate([{ transform: "none" }, { transform: mobile ? "translateY(24px) scale(.985)" : "translateX(24px)" }],
-      { duration: 200, easing: "cubic-bezier(.4,0,1,1)", fill: "forwards" }));
+    const fromTransform = dragY ? `translate3d(0, ${dragY}px, 0)` : "none";
+    const toTransform = mobile ? `translate3d(0, ${Math.max(24, dragY + 140)}px, 0) scale(.985)` : "translateX(24px)";
+    animations.push(sheet.animate([{ transform: fromTransform }, { transform: toTransform }],
+      { duration: dragY > 0 ? 220 : 200, easing: "cubic-bezier(.4,0,1,1)", fill: "forwards" }));
   }
   Promise.allSettled(animations.map((animation) => animation.finished)).then(() => {
     modal.remove();
@@ -11234,9 +15713,9 @@ function snapMobileNavIndicator(nav, position, target, velocity = 0) {
     if (!nav.isConnected || !interfaceMotionEnabled()) { cancelMobileNavMotion(); return; }
     const dt = Math.min(0.032, Math.max(0.001, (time - (snap.time ?? time - 16)) / 1000));
     snap.time = time;
-    // A bounded spring gives the nearest slot a clear pull, with a small soft landing.
+    // A bounded spring gives the nearest slot a clear pull, with a crisp KokonutUI landing.
     for (let i = 0; i < 2; i += 1) {
-      snap.velocity += ((target - snap.position) * 420 - snap.velocity * 32) * dt / 2;
+      snap.velocity += ((target - snap.position) * 460 - snap.velocity * 34) * dt / 2;
       snap.position += snap.velocity * dt / 2;
     }
     setMobileNavPosition(nav, Math.max(0, Math.min(max, snap.position)));
@@ -11381,10 +15860,12 @@ function render() {
   // Capture the visible position before cancelling an interrupted slide.
   cancelRouteTransition();
   const previousModal = elements.content?.querySelector?.(".modal-backdrop");
+  renderNotificationsPass = true;
+  renderNotificationsSnapshot = null;
   try {
   if (IS_ANDROID_APP && ["curriculum", "course-outline"].includes(state.view)) state.view = "overview";
   try { updatePersonalTermSelect(); } catch { /* 初始化阶段元素可能尚未准备好 */ }
-  const pageTitles = { overview: "总览", personal: "课表", exams: "考试", scores: "成绩", all: "全校课表", curriculum: "培养计划", "course-outline": "课程大纲", settings: "设置" };
+  const pageTitles = { overview: "总览", personal: "课表", exams: "考试", scores: "成绩", mooc: "慕课作业", all: "全校课表", curriculum: "培养计划", "course-outline": "课程大纲", settings: "设置" };
   const mobileView = mobileBottomNavView();
   document.querySelectorAll("[data-view]").forEach((tab) => {
     const target = tab.classList.contains("mobile-nav-item") ? mobileView : state.view;
@@ -11400,7 +15881,7 @@ function render() {
   // content.innerHTML 会随路由切换重建，但 Campus Header 属于外层
   // Mobile Shell；每次 render 只重新套用已有状态，绝不默认显示。
   applyNativeEcodePlaceholderState();
-  if (state.fatalError && state.view !== "settings" && !localScheduleItemsForTerm(state.termCode).length) {
+  if (state.fatalError && !["settings", "mooc"].includes(state.view) && !localScheduleItemsForTerm(state.termCode).length) {
     const completeError = IS_ANDROID_APP ? (state.androidLogin.message || state.fatalError) : state.fatalError;
     const loginPrivacy = IS_ANDROID_APP
       ? `<p class="muted">内置登录凭据仅使用 Android Keystore 加密保存在本机；也可以改用学校原网页账密或二维码登录。</p>`
@@ -11416,14 +15897,23 @@ function render() {
     elements.content.innerHTML = renderPageSkeleton();
     return;
   }
-  if (state.view === "overview") elements.content.innerHTML = renderOverview();
-  if (state.view === "scores") elements.content.innerHTML = state.loading && !state.data.scores.length && !hasCachedPersonalDomain("scores") ? renderPageSkeleton("scores") : renderScores();
-  if (state.view === "curriculum") elements.content.innerHTML = renderCurriculum();
-  if (state.view === "course-outline") elements.content.innerHTML = renderCourseOutline();
-  if (state.view === "exams") elements.content.innerHTML = state.loading && !state.data.exams.length && !hasCachedPersonalDomain("exams") ? renderPageSkeleton("exams") : renderExams();
-  if (state.view === "personal") elements.content.innerHTML = state.loading && !state.data.courses.length ? `${renderPageSkeleton("personal")}${renderCampusPromptModal()}` : renderPersonal();
-  if (state.view === "all") elements.content.innerHTML = renderAll();
-  if (state.view === "settings") elements.content.innerHTML = renderSettings();
+  let contentHtml = "";
+  if (state.view === "overview") contentHtml = renderOverview();
+  else if (state.view === "scores") contentHtml = state.loading && !state.data.scores.length && !hasCachedPersonalDomain("scores") ? renderPageSkeleton("scores") : renderScores();
+  else if (state.view === "curriculum") contentHtml = renderCurriculum();
+  else if (state.view === "course-outline") contentHtml = renderCourseOutline();
+  else if (state.view === "exams") contentHtml = state.loading && !state.data.exams.length && !hasCachedPersonalDomain("exams") ? renderPageSkeleton("exams") : renderExams();
+  else if (state.view === "mooc") contentHtml = renderMooc();
+  else if (state.view === "personal") contentHtml = state.loading && !state.data.courses.length ? `${renderPageSkeleton("personal")}${renderCampusPromptModal()}` : renderPersonal();
+  else if (state.view === "all") contentHtml = renderAll();
+  else if (state.view === "settings") contentHtml = renderSettings();
+  if (state.notificationModalOpen && !contentHtml.includes('class="modal-backdrop"')) {
+    contentHtml += renderNotificationModal();
+  }
+  if (state.confirmDialog) {
+    contentHtml += renderConfirmDialogModal();
+  }
+  elements.content.innerHTML = contentHtml;
   if (state.view === "all" && state.allTypeCode) {
     const mode = document.getElementById("allMode");
     if (mode) mode.value = state.allTypeCode;
@@ -11441,16 +15931,147 @@ function render() {
     // shared slide plane, including transitions to/from settings.
     syncPageLoadingIndicator();
     syncScheduleToolsLayout();
+    const sameView = renderedPageView === state.view;
+    if (typeof syncSegmentedControls === "function") syncSegmentedControls(sameView);
+    if (typeof syncDesktopSidebarNavbar === "function") syncDesktopSidebarNavbar(true);
+    if (typeof syncBellButtonBadge === "function") syncBellButtonBadge();
+    renderNotificationsPass = false;
+    renderNotificationsSnapshot = null;
+    if (typeof animateRollingNumbers === "function") animateRollingNumbers();
+    if (typeof animateActivityRings === "function") animateActivityRings();
+    if (typeof syncSaveButtonsState === "function") syncSaveButtonsState();
+    if (typeof syncCustomSelectAnchor === "function") syncCustomSelectAnchor();
+    const shouldStagger = typeof pendingStaggerReveal !== "undefined" && pendingStaggerReveal && !currentModal && interfaceMotionEnabled();
+    if (typeof pendingStaggerReveal !== "undefined") pendingStaggerReveal = false;
     // 页面切换从顶部开始；同页刷新、筛选和打开详情保留滚动位置。
-    if (renderedPageView !== state.view) {
+    if (!sameView) {
       const page = document.querySelector(".page-wrap");
       if (page) page.scrollTop = 0;
       renderedPageView = state.view;
       animateRouteArrival(departure);
     }
+    if (shouldStagger && typeof applyKokonutStaggerReveal === "function") applyKokonutStaggerReveal();
     // 无论页面走正常渲染、加载占位还是登录错误分支，都同步模态锁；
     // 这样任意新弹窗都默认隔离校园码手势，不依赖逐个绑定事件。
     syncNativeEcodeOverlayLock();
+  }
+}
+
+let pendingStaggerReveal = false;
+
+function requestStaggerReveal() {
+  if (interfaceMotionEnabled()) pendingStaggerReveal = true;
+}
+
+const STAGGER_CONTAINER_SELECTORS = Object.freeze({
+  overview: [".overview-page", ".overview-timeline", ".overview-list"],
+  personal: [".daily-course-list", ".local-schedule-records"],
+  exams: [".exam-list"],
+  mooc: [".mooc-task-list"],
+  scores: [".score-mobile-list"],
+  all: [".all-mobile-list", ".course-transfer-mobile-list"],
+  curriculum: [".curriculum-progress-grid", ".curriculum-tree"],
+  "course-outline": [".course-outline-list", ".course-outline-detail-page"],
+  settings: [".settings-tool-grid", ".settings-options-card"]
+});
+
+function applyKokonutStaggerReveal() {
+  if (!elements.content?.querySelectorAll || !interfaceMotionEnabled()) return;
+  const selectors = STAGGER_CONTAINER_SELECTORS[state.view] || [];
+  if (!selectors.length) return;
+  const containers = elements.content.querySelectorAll(selectors.join(", "));
+  for (let i = 0; i < containers.length; i += 1) {
+    const container = containers[i];
+    if (!container?.classList || !container.children?.length) continue;
+    container.classList.add("kokonut-stagger");
+    const limit = Math.min(container.children.length, 7);
+    for (let j = 0; j < limit; j += 1) {
+      container.children[j].style?.setProperty?.("--stagger-index", String(j));
+    }
+  }
+}
+
+const segmentedTabState = new Map();
+let segmentedResizeObserver = null;
+
+function measureSegmentedControlsBatch(containers, animateFromPrevious = false) {
+  const list = Array.isArray(containers) ? containers : [containers];
+  const plans = [];
+  // Pass 1 (READ ONLY): measure all active segment buttons before touching styles.
+  for (let i = 0; i < list.length; i += 1) {
+    const container = list[i];
+    if (!container?.querySelectorAll || !container.style?.setProperty) continue;
+    const buttons = Array.from(container.querySelectorAll("button"));
+    if (!buttons.length) continue;
+    const activeIndex = buttons.findIndex((btn) => btn.classList.contains("is-active") || btn.classList.contains("button-primary"));
+    const active = activeIndex >= 0 ? buttons[activeIndex] : null;
+    if (!active) continue;
+    const width = Number(active.offsetWidth);
+    const offset = Number(active.offsetLeft);
+    plans.push({ container, activeIndex, width, offset });
+  }
+  // Pass 2 (WRITE ONLY): apply indicator geometry cleanly without interleaving reflows.
+  const pendingAnim = [];
+  const motionOk = interfaceMotionEnabled() && typeof requestAnimationFrame === "function";
+  for (let i = 0; i < plans.length; i += 1) {
+    const { container, activeIndex, width, offset } = plans[i];
+    if (!Number.isFinite(width) || width <= 0) {
+      delete container.dataset.segReady;
+      delete container.dataset.segAnimate;
+      continue;
+    }
+    const segKey = container.dataset.segKey || "";
+    const prev = segKey ? segmentedTabState.get(segKey) : null;
+    if (animateFromPrevious && prev && prev.index !== activeIndex && prev.width > 0 && motionOk) {
+      delete container.dataset.segAnimate;
+      container.style.setProperty("--seg-offset", `${prev.offset}px`);
+      container.style.setProperty("--seg-width", `${prev.width}px`);
+      container.dataset.segReady = "1";
+      pendingAnim.push({ container, offset, width });
+    } else {
+      delete container.dataset.segAnimate;
+      container.style.setProperty("--seg-offset", `${offset}px`);
+      container.style.setProperty("--seg-width", `${width}px`);
+      container.dataset.segReady = "1";
+    }
+    if (segKey) segmentedTabState.set(segKey, { offset, width, index: activeIndex });
+  }
+  if (pendingAnim.length) {
+    void pendingAnim[0].container.offsetWidth;
+    requestAnimationFrame(() => {
+      for (let i = 0; i < pendingAnim.length; i += 1) {
+        const item = pendingAnim[i];
+        if (!item.container.isConnected) continue;
+        item.container.dataset.segAnimate = "1";
+        item.container.style.setProperty("--seg-offset", `${item.offset}px`);
+        item.container.style.setProperty("--seg-width", `${item.width}px`);
+      }
+    });
+  }
+}
+
+function measureSegmentedControl(container, animateFromPrevious = false) {
+  measureSegmentedControlsBatch([container], animateFromPrevious);
+}
+
+function syncSegmentedControls(animateFromPrevious = true) {
+  if (!elements.content?.querySelectorAll) return;
+  const containers = elements.content.querySelectorAll(".kokonut-segmented");
+  if (segmentedResizeObserver) segmentedResizeObserver.disconnect();
+  if (!containers.length) return;
+  if (!segmentedResizeObserver && typeof ResizeObserver === "function") {
+    segmentedResizeObserver = new ResizeObserver((entries) => {
+      const targets = [];
+      for (let i = 0; i < entries.length; i += 1) {
+        const target = entries[i]?.target;
+        if (target?.isConnected) targets.push(target);
+      }
+      if (targets.length) measureSegmentedControlsBatch(targets, false);
+    });
+  }
+  measureSegmentedControlsBatch(Array.from(containers), animateFromPrevious);
+  for (let i = 0; i < containers.length; i += 1) {
+    segmentedResizeObserver?.observe(containers[i]);
   }
 }
 
@@ -11545,10 +16166,13 @@ async function runRefresh(forceTerms = false) {
   restoreMissingPersonalCache();
   renderRefreshProgress();
   try {
+    if (forceTerms) resetAcademicStudentRoleCheck();
+    let ranLoadTerms = false;
     if (forceTerms || !state.terms.length || !state.personalCache.networkTermsAttempted) {
       try {
         updateAndroidSyncProgress("正在读取学校学期列表…");
         await loadTerms();
+        ranLoadTerms = true;
       } catch (error) {
         if (!hasCache) throw error;
         // 学期列表也可能因会话失效而暂时不可用；保留缓存中的学期选项。
@@ -11556,17 +16180,29 @@ async function runRefresh(forceTerms = false) {
       }
     }
     if (requestId !== refreshRequestSequence) return;
+    if (!ranLoadTerms) await ensureAcademicStudentRole(null, { force: false });
     const loaded = await loadTermData(requestId);
     if (!loaded || requestId !== refreshRequestSequence) return;
     const refreshed = state.personalCache.lastLiveEndpointCount > 0;
     if (refreshed) {
+      if (!state.errors.length) {
+        lastLiveAcademicSyncAt = Date.now();
+        lastLiveAcademicSyncTermCode = state.termCode || "";
+      } else {
+        lastLiveAcademicSyncAt = 0;
+      }
       setConnection("已连接 · 使用当前登录会话", "ready");
       updateAndroidSyncProgress(state.personalCache.saveError ? "同步完成，本机缓存暂未写入，可稍后重试。"
         : state.errors.length ? `数据已更新，${state.errors.length} 项信息暂未更新，可稍后刷新。`
         : "同步完成，最新教务数据已缓存到本机。");
       if (state.errors.length) setNotice(`数据已自动更新，但有 ${state.errors.length} 项接口暂时失败，可点击刷新重试。`, "", TOAST_CATEGORY_ESSENTIAL);
-      else setNotice("数据已更新，个人结果已缓存到本机。", "success", TOAST_CATEGORY_ESSENTIAL);
+      else {
+        setNotice("数据已更新，个人结果已缓存到本机。", "success", TOAST_CATEGORY_ESSENTIAL);
+        if (refreshTriggeredByUser && typeof triggerRefreshSuccessMorph === "function") triggerRefreshSuccessMorph();
+      }
+      refreshTriggeredByUser = false;
     } else if (hasCache) {
+      refreshTriggeredByUser = false;
       state.personalCache.source = "cache";
       setConnection("离线 · 使用本地缓存", "ready");
       updateAndroidSyncProgress("暂时无法更新，继续显示本机缓存。");
@@ -12101,6 +16737,22 @@ function localScheduleSectionText(item) {
 }
 
 function localScheduleItemToCourseRow(item) {
+  const firstWeekStart = state.calendar?.firstWeekStart || "";
+  if (item && typeof item === "object") {
+    const cached = localItemToRowWeakCache.get(item);
+    if (cached
+      && cached.firstWeekStart === firstWeekStart
+      && cached.updatedAt === item.updatedAt
+      && cached.termCode === item.termCode
+      && cached.title === item.title
+      && cached.teacher === item.teacher
+      && cached.location === item.location
+      && cached.colorKey === item.colorKey
+      && cached.course === item.course
+      && cached.event === item.event) {
+      return cached.row;
+    }
+  }
   const normalized = normalizeLocalScheduleItem(item);
   const event = normalized.type === "event";
   const date = event ? normalizeCalendarDate(normalized.event.date) : null;
@@ -12115,7 +16767,7 @@ function localScheduleItemToCourseRow(item) {
   const weekday = localScheduleWeekdayText(weekdayIndex);
   const section = sectionValue?.startSection ? localScheduleSectionText(normalized) : "";
   const clock = localScheduleClockText(normalized);
-  return {
+  const row = {
     name: normalized.title,
     code: normalized.courseCode || `LOCAL-${normalized.id.slice(0, 8)}`,
     catalogCode: "",
@@ -12144,13 +16796,50 @@ function localScheduleItemToCourseRow(item) {
     startTime: sectionValue?.startTime || "",
     endTime: sectionValue?.endTime || ""
   };
+  if (item && typeof item === "object") {
+    localItemToRowWeakCache.set(item, {
+      firstWeekStart,
+      updatedAt: item.updatedAt,
+      termCode: item.termCode,
+      title: item.title,
+      teacher: item.teacher,
+      location: item.location,
+      colorKey: item.colorKey,
+      course: item.course,
+      event: item.event,
+      row
+    });
+  }
+  return row;
 }
 
 function schoolPersonalScheduleRows(rows = state.data.courses, detailRows = state.data.scheduleDetail) {
-  const sourceRows = (Array.isArray(rows) ? rows : []).filter((row) => row?.source !== "local");
-  return dedupeScheduleOccurrenceRows(sourceRows
-    .flatMap((course) => courseArrangementRows(course, "personal", detailRows))
-    .filter(hasSchedulePlacement));
+  const inputRows = Array.isArray(rows) ? rows : [];
+  const inputDetails = Array.isArray(detailRows) ? detailRows : [];
+  const stateCourses = state.data.courses;
+  if (schoolScheduleMemo
+    && shallowArrayMatches(inputRows, schoolScheduleMemo.inputRows)
+    && shallowArrayMatches(inputDetails, schoolScheduleMemo.inputDetails)
+    && shallowArrayMatches(stateCourses, schoolScheduleMemo.stateCourses)) {
+    return schoolScheduleMemo.result;
+  }
+  const expanded = [];
+  for (let i = 0; i < inputRows.length; i += 1) {
+    const course = inputRows[i];
+    if (!course || course.source === "local") continue;
+    const arrangements = courseArrangementRows(course, "personal", inputDetails);
+    for (let j = 0; j < arrangements.length; j += 1) {
+      if (hasSchedulePlacement(arrangements[j])) expanded.push(arrangements[j]);
+    }
+  }
+  const result = dedupeScheduleOccurrenceRows(expanded);
+  schoolScheduleMemo = {
+    inputRows: inputRows.slice(),
+    inputDetails: inputDetails.slice(),
+    stateCourses: Array.isArray(stateCourses) ? stateCourses.slice() : stateCourses,
+    result
+  };
+  return result;
 }
 
 function schoolScheduleOccurrenceKey(course) {
@@ -12235,10 +16924,10 @@ function renderDayMovesModal() {
   const rules = dayMovesForTerm();
   const draft = state.localSchedule.dayMoveDraft || {};
   const records = rules.map(rule => `<div class="local-hidden-school-row"><div><strong>${escapeHtml(rule.from)} → ${escapeHtml(rule.to)}</strong><small>整天课程移动；目标日原有课程保留</small></div><button class="button button-danger button-small" type="button" data-action="delete-day-move" data-move-id="${escapeHtml(rule.id)}">删除并恢复</button></div>`).join("");
-  return `<div class="modal-backdrop" role="presentation"><section class="detail-modal" role="dialog" aria-modal="true" aria-label="调休与整天调课"><div class="detail-modal-head"><div><h3>调休 / 整天调课</h3><p class="muted">当前学期：${escapeHtml(localScheduleTermName(state.termCode))}</p></div><button class="button button-ghost" type="button" data-action="close-day-moves">关闭</button></div><p class="muted">将原日期的教务课程和自定义课程整体移到目标日期，原日期不再上这些课。保留上课时间、地点和教师；目标日原有课程仍保留，可能发生冲突。一次性日程、考试不移动。规则仅保存在本机，联网刷新不会覆盖。</p><p class="muted">多条规则按原始课表同时执行，不连锁移动。交换两天时添加两条相反规则；删除规则即可恢复。</p>${!dayMoveCalendarReady() ? `<p class="local-form-error">请先在设置中填写正确的“第一周周日”，调休规则才能生效。</p>` : ""}<div class="local-form-grid"><label class="local-form-field"><span>原上课日期</span><input id="dayMoveFrom" type="date" value="${escapeHtml(draft.from || "")}" /></label><label class="local-form-field"><span>调整到</span><input id="dayMoveTo" type="date" value="${escapeHtml(draft.to || "")}" /></label></div>${state.localSchedule.dayMoveError ? `<p class="local-form-error" role="alert">${escapeHtml(state.localSchedule.dayMoveError)}</p>` : ""}<div class="schedule-export-actions"><button class="button button-primary" type="button" data-action="save-day-move" ${state.localSchedule.dayMoveSaving ? "disabled" : ""}>添加调课</button></div><section class="local-hidden-school-section"><h4>已添加 ${rules.length} 条</h4>${records || `<p class="muted">尚未添加调休规则。</p>`}</section></section></div>`;
+  return `<div class="modal-backdrop" role="presentation"><section class="detail-modal" role="dialog" aria-modal="true" aria-label="调休与整天调课">${SHEET_HANDLE_MARKUP}<div class="detail-modal-head"><div><h3>调休 / 整天调课</h3><p class="muted">当前学期：${escapeHtml(localScheduleTermName(state.termCode))}</p></div><button class="button button-ghost" type="button" data-action="close-day-moves">关闭</button></div><p class="muted">将原日期的教务课程和自定义课程整体移到目标日期，原日期不再上这些课。保留上课时间、地点和教师；目标日原有课程仍保留，可能发生冲突。一次性日程、考试不移动。规则仅保存在本机，联网刷新不会覆盖。</p><p class="muted">多条规则按原始课表同时执行，不连锁移动。交换两天时添加两条相反规则；删除规则即可恢复。</p>${!dayMoveCalendarReady() ? `<p class="local-form-error">请先在设置中填写正确的“第一周周日”，调休规则才能生效。</p>` : ""}<div class="local-form-grid"><label class="local-form-field"><span>原上课日期</span><input id="dayMoveFrom" type="date" value="${escapeHtml(draft.from || "")}" /></label><label class="local-form-field"><span>调整到</span><input id="dayMoveTo" type="date" value="${escapeHtml(draft.to || "")}" /></label></div>${state.localSchedule.dayMoveError ? `<p class="local-form-error" role="alert">${escapeHtml(state.localSchedule.dayMoveError)}</p>` : ""}<div class="schedule-export-actions"><button class="button button-primary save-button particle-save-btn" type="button" data-action="save-day-move" data-save-state="idle" ${state.localSchedule.dayMoveSaving ? "disabled" : ""}>添加调课</button></div><section class="local-hidden-school-section"><h4>已添加 ${rules.length} 条</h4>${records || `<p class="muted">尚未添加调休规则。</p>`}</section></section></div>`;
 }
 
-async function handleDayMoveAction(action, button) {
+async function handleDayMoveAction(action, button, event = null) {
   const local = state.localSchedule;
   if (action === "open-day-moves") {
     clearActiveModalState();
@@ -12271,6 +16960,7 @@ async function handleDayMoveAction(action, button) {
   }
   local.dayMoveSaving = true;
   const profile = local.profileKey;
+  let savedOk = false;
   try {
     // Do not expose the new rule until its persistence succeeds.
     await saveLocalSchedule({ ...localSchedulePayload(), dayMoves: normalizeDayMoves(next) });
@@ -12278,14 +16968,19 @@ async function handleDayMoveAction(action, button) {
       local.dayMoves = next;
       local.dayMoveDraft = null;
       local.dayMoveError = "";
+      savedOk = true;
       setNotice(action === "delete-day-move" ? "已删除调课规则并恢复原课表。" : "调课已保存到本机。", "success");
     }
   } catch (error) {
     if (local.profileKey === profile) local.dayMoveError = `保存失败，原课表未改变：${error.message || "本地存储不可用"}`;
   } finally {
     local.dayMoveSaving = false;
-    render();
   }
+  if (savedOk && action === "save-day-move" && button?.getBoundingClientRect && event?.isTrusted !== false && typeof runParticleSaveTransition === "function") {
+    await runParticleSaveTransition(button, { event, label: "已保存", holdMs: 560 });
+    local.dayMovesOpen = false;
+  }
+  render();
 }
 
 function basePersonalScheduleRows(rows = state.data.courses) {
@@ -12300,8 +16995,65 @@ function basePersonalScheduleRows(rows = state.data.courses) {
   return [...schoolRows, ...localRows];
 }
 
+function localItemsMatchSignature(items, sig) {
+  if (!sig || !shallowArrayMatches(items, sig.items)) return false;
+  for (let i = 0; i < items.length; i += 1) {
+    const item = items[i];
+    if (item?.enabled !== sig.enabled[i] || item?.updatedAt !== sig.updatedAt[i] || item?.termCode !== sig.termCode[i]) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function captureLocalItemsSignature(items) {
+  const list = Array.isArray(items) ? items : [];
+  const len = list.length;
+  const enabled = new Array(len);
+  const updatedAt = new Array(len);
+  const termCode = new Array(len);
+  for (let i = 0; i < len; i += 1) {
+    const item = list[i];
+    enabled[i] = item?.enabled;
+    updatedAt[i] = item?.updatedAt;
+    termCode[i] = item?.termCode;
+  }
+  return { items: list.slice(), enabled, updatedAt, termCode };
+}
+
 function mergedPersonalScheduleRows(rows = state.data.courses) {
-  return applyDayMoves(basePersonalScheduleRows(rows));
+  const inputRows = Array.isArray(rows) ? rows : [];
+  const stateCourses = state.data.courses;
+  const stateDetails = state.data.scheduleDetail;
+  const termCode = state.termCode;
+  const firstWeekStart = state.calendar?.firstWeekStart || "";
+  const hiddenEntries = state.localSchedule.hiddenSchoolEntries;
+  const dayMoves = state.localSchedule.dayMoves;
+  const localItems = state.localSchedule.items;
+  if (mergedScheduleMemo
+    && mergedScheduleMemo.termCode === termCode
+    && mergedScheduleMemo.firstWeekStart === firstWeekStart
+    && shallowArrayMatches(inputRows, mergedScheduleMemo.inputRows)
+    && shallowArrayMatches(stateCourses, mergedScheduleMemo.stateCourses)
+    && shallowArrayMatches(stateDetails, mergedScheduleMemo.stateDetails)
+    && shallowArrayMatches(hiddenEntries, mergedScheduleMemo.hiddenEntries)
+    && shallowArrayMatches(dayMoves, mergedScheduleMemo.dayMoves)
+    && localItemsMatchSignature(localItems, mergedScheduleMemo.localItemsSig)) {
+    return mergedScheduleMemo.result;
+  }
+  const result = applyDayMoves(basePersonalScheduleRows(rows));
+  mergedScheduleMemo = {
+    termCode,
+    firstWeekStart,
+    inputRows: inputRows.slice(),
+    stateCourses: Array.isArray(stateCourses) ? stateCourses.slice() : stateCourses,
+    stateDetails: Array.isArray(stateDetails) ? stateDetails.slice() : stateDetails,
+    hiddenEntries: Array.isArray(hiddenEntries) ? hiddenEntries.slice() : hiddenEntries,
+    dayMoves: Array.isArray(dayMoves) ? dayMoves.slice() : dayMoves,
+    localItemsSig: captureLocalItemsSignature(localItems),
+    result
+  };
+  return result;
 }
 
 function normalizedScheduleCourses(rows) {
@@ -12310,10 +17062,14 @@ function normalizedScheduleCourses(rows) {
 
 function dedupeScheduleOccurrenceRows(rows) {
   const seen = new Set();
-  return (rows || []).filter((course) => {
+  const kept = [];
+  const schoolIndex = buildCourseIdentityIndex([], false);
+  const score = (row) => (row?.teachingClassId ? 2 : 0) + (extractClockText(row?.time) ? 1 : 0);
+  for (const course of (rows || [])) {
+    const source = course?.source || "school";
     const range = courseSectionRange(course);
     const key = [
-      course.source || "school",
+      source,
       course.localId || course.code || course.catalogCode,
       course.name,
       courseDayIndex(course),
@@ -12322,14 +17078,41 @@ function dedupeScheduleOccurrenceRows(rows) {
       course.localDate,
       course.dayMoveFrom,
       extractClockText(course.time) || [course.startTime, course.endTime].filter(Boolean).join("-"),
-      course.teacher,
+      source === "local" ? course.teacher : comparableTeacherTokens(course.teacher).join(","),
       course.campus,
       course.location
     ].map((value) => String(value ?? "").trim()).join("|");
-    if (seen.has(key)) return false;
+    if (seen.has(key)) continue;
+    if (source === "school") {
+      const slot = findInCourseIdentityIndex(schoolIndex, course, (entry) => (
+        (entry.row.localDate || "") === (course.localDate || "")
+        && (entry.row.dayMoveFrom || "") === (course.dayMoveFrom || "")
+        && (entry.row.dayMoveDate || "") === (course.dayMoveDate || "")
+        && sameCourse(entry.row, course)
+      ));
+      if (slot) {
+        const existing = slot.row;
+        if (score(course) > score(existing)) {
+          const preferred = { ...course };
+          mergeCourseFields(preferred, existing);
+          slot.row = preferred;
+          kept[slot.index] = preferred;
+        } else {
+          mergeCourseFields(existing, course);
+        }
+        seen.add(key);
+        continue;
+      }
+      const newSlot = { index: kept.length, row: course };
+      seen.add(key);
+      kept.push(course);
+      addToCourseIdentityIndex(schoolIndex, course, newSlot);
+      continue;
+    }
     seen.add(key);
-    return true;
-  });
+    kept.push(course);
+  }
+  return kept;
 }
 
 function expandedScheduleOccurrenceRows(rows) {
@@ -12342,7 +17125,63 @@ function expandedScheduleOccurrenceRows(rows) {
   return dedupeScheduleOccurrenceRows(expanded);
 }
 
+function getArrangementDetailIndex(detailRows) {
+  if (!Array.isArray(detailRows)) return null;
+  const cached = arrangementDetailIndexWeakCache.get(detailRows);
+  if (cached && shallowArrayMatches(detailRows, cached.snapshot)) return cached;
+  const byCourseId = new Map();
+  const bySourceCourseIndex = new Map();
+  const noSourceIndex = [];
+  for (let i = 0; i < detailRows.length; i += 1) {
+    const detail = detailRows[i];
+    if (!detail || typeof detail !== "object") continue;
+    if (detail.courseId) {
+      let list = byCourseId.get(detail.courseId);
+      if (!list) { list = []; byCourseId.set(detail.courseId, list); }
+      list.push(detail);
+    }
+    if (Number.isInteger(detail.sourceCourseIndex)) {
+      let list = bySourceCourseIndex.get(detail.sourceCourseIndex);
+      if (!list) { list = []; bySourceCourseIndex.set(detail.sourceCourseIndex, list); }
+      list.push(detail);
+    } else {
+      noSourceIndex.push(detail);
+    }
+  }
+  const noSourceIndexIdentity = buildCourseIdentityIndex(noSourceIndex, false);
+  const entry = {
+    snapshot: detailRows.slice(),
+    byCourseId,
+    bySourceCourseIndex,
+    noSourceIndexIdentity
+  };
+  arrangementDetailIndexWeakCache.set(detailRows, entry);
+  return entry;
+}
+
 function courseArrangementRows(course, scope = "personal", detailRows = state.data.scheduleDetail) {
+  let scopeCache = null;
+  if (scope === "personal" && course && typeof course === "object" && Array.isArray(detailRows)) {
+    scopeCache = courseArrangementRowsWeakCache.get(detailRows);
+    if (!scopeCache
+      || !shallowArrayMatches(detailRows, scopeCache.detailSnapshot)
+      || !shallowArrayMatches(state.data.courses, scopeCache.coursesSnapshot)
+      || !shallowArrayMatches(state.data.scheduleDetail, scopeCache.stateDetailSnapshot)) {
+      scopeCache = {
+        detailSnapshot: detailRows.slice(),
+        coursesSnapshot: Array.isArray(state.data.courses) ? state.data.courses.slice() : state.data.courses,
+        stateDetailSnapshot: Array.isArray(state.data.scheduleDetail) ? state.data.scheduleDetail.slice() : state.data.scheduleDetail,
+        map: new WeakMap()
+      };
+      courseArrangementRowsWeakCache.set(detailRows, scopeCache);
+    }
+    const cachedEntry = scopeCache.map.get(course);
+    if (cachedEntry
+      && cachedEntry.sportProjects === course.sportProjects
+      && cachedEntry.teacher === course.teacher) {
+      return cachedEntry.value;
+    }
+  }
   // Resolve ownership before mapping: persisted rows have no raw field and
   // mapCourse creates a new object, which cannot be found in state.data.courses.
   // Losing this index discards every indexed detail and leaves only the first
@@ -12350,26 +17189,64 @@ function courseArrangementRows(course, scope = "personal", detailRows = state.da
   const sourceIndex = scope === "personal" ? courseIndexForScope(course, scope) : -1;
   const mapped = course?.source === "local" || course?.raw ? course : mapCourse(course);
   if (mapped?.source === "local") return [mapped];
-  const details = scope === "personal"
-    ? (Array.isArray(detailRows) ? detailRows : []).filter((detail) => {
-      if (mapped.courseId && detail?.courseId) return mapped.courseId === detail.courseId;
-      if (Number.isInteger(detail?.sourceCourseIndex) && sourceIndex >= 0) return detail.sourceCourseIndex === sourceIndex;
-      if (Number.isInteger(detail?.sourceCourseIndex)) return false;
-      const mappedCode = comparableCourseIdentity(mapped.code || mapped.catalogCode);
+  let details = [];
+  if (scope === "personal" && Array.isArray(detailRows) && detailRows.length) {
+    const detailIdx = getArrangementDetailIndex(detailRows);
+    const seenCandidates = new Set();
+    const mappedCode = comparableCourseIdentity(mapped.code || mapped.catalogCode);
+    const checkDetail = (detail) => {
+      if (seenCandidates.has(detail)) return;
+      seenCandidates.add(detail);
+      if (mapped.courseId && detail?.courseId) {
+        if (mapped.courseId === detail.courseId) details.push(detail);
+        return;
+      }
+      if (Number.isInteger(detail?.sourceCourseIndex) && sourceIndex >= 0) {
+        if (detail.sourceCourseIndex === sourceIndex) details.push(detail);
+        return;
+      }
+      if (Number.isInteger(detail?.sourceCourseIndex)) return;
       const detailCode = comparableCourseIdentity(detail.code || detail.catalogCode);
-      if (mappedCode && detailCode && mappedCode !== detailCode) return false;
-      return courseIdentityMatches(mapped, detail);
-    })
-    : [];
+      if (mappedCode && detailCode && mappedCode !== detailCode) return;
+      if (courseIdentityMatches(mapped, detail)) details.push(detail);
+    };
+    if (mapped.courseId && detailIdx.byCourseId.has(mapped.courseId)) {
+      const list = detailIdx.byCourseId.get(mapped.courseId);
+      for (let i = 0; i < list.length; i += 1) checkDetail(list[i]);
+    }
+    if (sourceIndex >= 0 && detailIdx.bySourceCourseIndex.has(sourceIndex)) {
+      const list = detailIdx.bySourceCourseIndex.get(sourceIndex);
+      for (let i = 0; i < list.length; i += 1) checkDetail(list[i]);
+    }
+    const nameKey = hasDisplayValue(mapped.name) ? comparableCourseIdentity(mapped.name) : "";
+    const codeKey = hasDisplayValue(mapped.code) ? comparableCourseIdentity(mapped.code) : "";
+    if (nameKey) {
+      const b1 = detailIdx.noSourceIndexIdentity.byName.get(nameKey);
+      if (b1) for (let i = 0; i < b1.length; i += 1) checkDetail(b1[i]);
+      if (codeKey) {
+        const b2 = detailIdx.noSourceIndexIdentity.byCodeNoName.get(codeKey);
+        if (b2) for (let i = 0; i < b2.length; i += 1) checkDetail(b2[i]);
+      }
+    } else if (codeKey) {
+      const b3 = detailIdx.noSourceIndexIdentity.byCode.get(codeKey);
+      if (b3) for (let i = 0; i < b3.length; i += 1) checkDetail(b3[i]);
+    }
+  }
   const fallback = (mapped.arrangementsComplete ? [] : expandMappedCourse(mapped)).map((detail) => (
     sourceIndex >= 0 && !Number.isInteger(detail?.sourceCourseIndex)
       ? { ...detail, sourceCourseIndex: sourceIndex }
       : detail
   ));
+  const detailIndexLookup = getScheduleDetailIndex(state.data.scheduleDetail);
   const merged = [];
-  [...details, ...fallback].forEach((candidate) => {
-    const detailIndex = state.data.scheduleDetail.indexOf(candidate);
-    const existingIndex = merged.findIndex((item) => sameCourse(item, candidate));
+  const allCandidates = details.length && !fallback.length ? details : [...details, ...fallback];
+  for (let i = 0; i < allCandidates.length; i += 1) {
+    const candidate = allCandidates[i];
+    const detailIndex = detailIndexLookup ? (detailIndexLookup.byObj.get(candidate) ?? -1) : -1;
+    let existingIndex = -1;
+    for (let j = 0; j < merged.length; j += 1) {
+      if (sameCourse(merged[j], candidate)) { existingIndex = j; break; }
+    }
     if (existingIndex >= 0) {
       const combined = { ...merged[existingIndex] };
       mergeCourseFields(combined, candidate);
@@ -12381,8 +17258,9 @@ function courseArrangementRows(course, scope = "personal", detailRows = state.da
     } else {
       merged.push({ ...candidate, ...(detailIndex >= 0 ? { sourceDetailIndex: detailIndex } : {}) });
     }
-  });
-  return dedupeScheduleOccurrenceRows(merged).sort((left, right) => {
+  }
+  const deduped = merged.length > 1 ? dedupeScheduleOccurrenceRows(merged) : merged;
+  const result = deduped.sort((left, right) => {
     const leftDay = courseDayIndex(left);
     const rightDay = courseDayIndex(right);
     const leftRange = courseSectionRange(left);
@@ -12392,8 +17270,16 @@ function courseArrangementRows(course, scope = "personal", detailRows = state.da
     return (leftDay < 0 ? 8 : leftDay) - (rightDay < 0 ? 8 : rightDay)
       || (leftRange?.start || 99) - (rightRange?.start || 99)
       || leftWeek - rightWeek
-      || String(left.location || "").localeCompare(String(right.location || ""), "zh-CN");
+      || zhCnCollator.compare(String(left.location || ""), String(right.location || ""));
   });
+  if (scopeCache) {
+    scopeCache.map.set(course, {
+      sportProjects: course.sportProjects,
+      teacher: course.teacher,
+      value: result
+    });
+  }
+  return result;
 }
 
 function personalScheduleRows(rows = state.data.courses) {
@@ -12401,7 +17287,7 @@ function personalScheduleRows(rows = state.data.courses) {
 }
 
 function localScheduleRowById(id) {
-  const item = (state.localSchedule.items || []).find((candidate) => candidate.id === String(id || ""));
+  const item = getLocalItemById(id);
   return item ? localScheduleItemToCourseRow(item) : null;
 }
 
@@ -12482,6 +17368,24 @@ function campusPeriodClockRange(item) {
 }
 
 function localScheduleClockRange(item) {
+  const campusCode = normalizeCampusCode(state.campus?.code);
+  if (item && typeof item === "object") {
+    const cached = localScheduleClockRangeWeakCache.get(item);
+    if (cached
+      && cached.campusCode === campusCode
+      && cached.source === item.source
+      && cached.localType === item.localType
+      && cached.startTime === item.startTime
+      && cached.endTime === item.endTime
+      && cached.time === item.time
+      && cached.detail === item.detail
+      && cached.section === item.section
+      && cached.campus === item.campus
+      && cached.location === item.location
+      && cached.raw === item.raw) {
+      return cached.value;
+    }
+  }
   const row = item?.source === "local" && item?.localType
     ? item
     : item?.source === "local"
@@ -12489,8 +17393,9 @@ function localScheduleClockRange(item) {
       : item;
   const directStart = overviewClockMinutes(row?.startTime);
   const directEnd = overviewClockMinutes(row?.endTime);
+  let value;
   if (directStart !== null || directEnd !== null) {
-    return {
+    value = {
       start: directStart,
       end: directEnd,
       startText: row?.startTime || "",
@@ -12499,10 +17404,29 @@ function localScheduleClockRange(item) {
       hasEnd: directEnd !== null,
       hasRange: directStart !== null && directEnd !== null && directEnd > directStart
     };
+  } else {
+    const explicitRange = scheduleClockRangeFromText([row?.time, row?.detail, rawScheduleText(row?.raw)].filter(Boolean).join(" "));
+    value = (explicitRange.hasStart || explicitRange.hasEnd)
+      ? { ...explicitRange, source: "explicit" }
+      : (campusPeriodClockRange(row) || { ...explicitRange, source: "unknown", campusCode: "" });
   }
-  const explicitRange = scheduleClockRangeFromText([row?.time, row?.detail, rawScheduleText(row?.raw)].filter(Boolean).join(" "));
-  if (explicitRange.hasStart || explicitRange.hasEnd) return { ...explicitRange, source: "explicit" };
-  return campusPeriodClockRange(row) || { ...explicitRange, source: "unknown", campusCode: "" };
+  if (item && typeof item === "object") {
+    localScheduleClockRangeWeakCache.set(item, {
+      campusCode,
+      source: item.source,
+      localType: item.localType,
+      startTime: item.startTime,
+      endTime: item.endTime,
+      time: item.time,
+      detail: item.detail,
+      section: item.section,
+      campus: item.campus,
+      location: item.location,
+      raw: item.raw,
+      value
+    });
+  }
+  return value;
 }
 
 function courseClockText(course) {
@@ -12566,7 +17490,7 @@ function scheduleCollisionOccurrence(left, right) {
   const leftWeeks = courseWeekNumbers(left);
   const rightWeeks = courseWeekNumbers(right);
   if (leftWeeks.size && rightWeeks.size) {
-    if (![...leftWeeks].some((week) => rightWeeks.has(week))) {
+    if (!weekMasksOverlap(left, right)) {
       return { status: "none", reason: "week-separated", reasons: [] };
     }
   } else {
@@ -12697,33 +17621,41 @@ function compareCourseScheduleOverlap(left, right) {
 
 function filterCoursesForDate(rows, date) {
   const normalizedDate = localDateOnly(date);
+  const dateStr = localScheduleDate(normalizedDate);
   const info = academicDayInfo(normalizedDate);
-  return (rows || [])
-    .filter((course) => {
-      if (course.dayMoveExcludedDates?.includes(localScheduleDate(normalizedDate))) return false;
-      if (course.dayMoveDate) return course.dayMoveDate === localScheduleDate(normalizedDate);
-      if (scheduleItemIsEvent(course)) return course.localDate === localScheduleDate(normalizedDate);
-      if (info.week === null) return false;
-      if (courseDayIndex(course) !== info.weekdayIndex) return false;
+  const matched = [];
+  const list = rows || [];
+  for (let i = 0; i < list.length; i += 1) {
+    const course = list[i];
+    if (course.dayMoveExcludedDates?.includes(dateStr)) continue;
+    if (course.dayMoveDate) {
+      if (course.dayMoveDate !== dateStr) continue;
+    } else if (scheduleItemIsEvent(course)) {
+      if (course.localDate !== dateStr) continue;
+    } else {
+      if (info.week === null) continue;
+      if (courseDayIndex(course) !== info.weekdayIndex) continue;
       const weeks = courseWeekNumbers(course);
-      return !weeks.size || weeks.has(info.week);
-    })
-    .filter((course) => {
-      if (course?.source !== "local") return true;
-      const item = (state.localSchedule.items || []).find((candidate) => candidate.id === course.localId);
-      if (!item) return true;
-      const originalDate = course.dayMoveFrom || localScheduleDate(normalizedDate);
-      if (item.excludedDates?.includes(originalDate)) return false;
-      const week = course.dayMoveFrom ? academicDayInfo(course.dayMoveFrom).week : info.week;
-      return !Number.isInteger(week) || !item.excludedWeeks?.includes(week);
-    })
-    .sort((left, right) => {
-      const leftClock = localScheduleClockRange(left).start;
-      const rightClock = localScheduleClockRange(right).start;
-      return (leftClock ?? 9999) - (rightClock ?? 9999)
-        || (courseSectionRange(left)?.start || 99) - (courseSectionRange(right)?.start || 99)
-        || String(left.name || "").localeCompare(String(right.name || ""), "zh-CN");
-    });
+      if (weeks.size && !weeks.has(info.week)) continue;
+    }
+    if (course?.source === "local") {
+      const item = getLocalItemById(course.localId);
+      if (item) {
+        const originalDate = course.dayMoveFrom || dateStr;
+        if (item.excludedDates?.includes(originalDate)) continue;
+        const week = course.dayMoveFrom ? academicDayInfo(course.dayMoveFrom).week : info.week;
+        if (Number.isInteger(week) && item.excludedWeeks?.includes(week)) continue;
+      }
+    }
+    matched.push(course);
+  }
+  return matched.sort((left, right) => {
+    const leftClock = localScheduleClockRange(left).start;
+    const rightClock = localScheduleClockRange(right).start;
+    return (leftClock ?? 9999) - (rightClock ?? 9999)
+      || (courseSectionRange(left)?.start || 99) - (courseSectionRange(right)?.start || 99)
+      || zhCnCollator.compare(String(left.name || ""), String(right.name || ""));
+  });
 }
 
 function overviewTodayCourses(rows, date = new Date()) {
@@ -12769,12 +17701,23 @@ function overviewNextCourse(rows, date = new Date()) {
 }
 
 function courseIndexForScope(course, scope = "personal") {
-  if (scope === "all-detail") return (state.allDetail?.courses || []).indexOf(course);
-  if (scope === "all") return state.allRows.indexOf(course?.raw || course);
-  if (course?.courseId) return state.data.courses.findIndex(row => row.courseId === course.courseId);
+  if (scope === "all-detail") {
+    const idx = getCourseListIndex(state.allDetail?.courses);
+    return idx ? (idx.byObj.get(course) ?? -1) : -1;
+  }
+  if (scope === "all") {
+    const idx = getCourseListIndex(state.allRows);
+    return idx ? (idx.byObj.get(course?.raw || course) ?? -1) : -1;
+  }
+  const idx = getCourseListIndex(state.data.courses);
+  if (course?.courseId && idx) {
+    const byId = idx.byId.get(course.courseId);
+    if (byId !== undefined) return byId;
+    return -1;
+  }
   return Number.isInteger(course?.sourceCourseIndex) && course.sourceCourseIndex >= 0
     ? course.sourceCourseIndex
-    : state.data.courses.indexOf(course);
+    : (idx ? (idx.byObj.get(course) ?? -1) : -1);
 }
 
 function courseActionAttributes(course, scope = "personal") {
@@ -12783,9 +17726,15 @@ function courseActionAttributes(course, scope = "personal") {
   }
   if (course?.dayMoveDate) return `type="button" data-action="show-course" data-course-scope="personal"${movedCourseAttributes(course)}`;
   const index = courseIndexForScope(course, scope);
-  const detailIndex = scope === "personal"
-    ? Number.isInteger(course?.sourceDetailIndex) ? course.sourceDetailIndex : state.data.scheduleDetail.indexOf(course)
-    : -1;
+  let detailIndex = -1;
+  if (scope === "personal") {
+    if (Number.isInteger(course?.sourceDetailIndex)) {
+      detailIndex = course.sourceDetailIndex;
+    } else {
+      const detailIdx = getScheduleDetailIndex(state.data.scheduleDetail);
+      detailIndex = detailIdx ? (detailIdx.byObj.get(course) ?? -1) : -1;
+    }
+  }
   if (index < 0 && detailIndex < 0) return "";
   const sourceIndex = index >= 0 ? index : course.sourceCourseIndex;
   return `type="button" data-action="show-course" data-course-scope="${scope}" data-course-index="${sourceIndex}"${detailIndex >= 0 ? ` data-course-detail-index="${detailIndex}"` : ""}`;
@@ -12794,9 +17743,15 @@ function courseActionAttributes(course, scope = "personal") {
 function courseDataAttributes(course, scope = "personal") {
   if (course?.source === "local" && course.localId) return `data-course-source="local" data-local-schedule-id="${escapeHtml(course.localId)}"`;
   const index = courseIndexForScope(course, scope);
-  const detailIndex = scope === "personal"
-    ? Number.isInteger(course?.sourceDetailIndex) ? course.sourceDetailIndex : state.data.scheduleDetail.indexOf(course)
-    : -1;
+  let detailIndex = -1;
+  if (scope === "personal") {
+    if (Number.isInteger(course?.sourceDetailIndex)) {
+      detailIndex = course.sourceDetailIndex;
+    } else {
+      const detailIdx = getScheduleDetailIndex(state.data.scheduleDetail);
+      detailIndex = detailIdx ? (detailIdx.byObj.get(course) ?? -1) : -1;
+    }
+  }
   if (index < 0 && detailIndex < 0) return "";
   const sourceIndex = index >= 0 ? index : course.sourceCourseIndex;
   return `data-action="show-course" data-course-scope="${scope}" data-course-index="${sourceIndex}"${detailIndex >= 0 ? ` data-course-detail-index="${detailIndex}"` : ""}`;
@@ -14114,7 +19069,7 @@ function renderCourseOutlineList() {
     ["unit", "开课单位", "单位代码或名称", "outlineFilterUnit"],
     ["level", "课程层次", "如 本科", "outlineFilterLevel"],
     ["grade", "课程级别", "如 基础 / 核心", "outlineFilterGrade"]
-  ].map(([key, label, placeholder, id]) => `<label class="course-outline-filter"><span>${escapeHtml(label)}</span><input id="${id}" data-outline-filter="${key}" value="${escapeHtml(filters[key] || "")}" placeholder="${escapeHtml(placeholder)}" /></label>`).join("");
+  ].map(([key, label, placeholder, id]) => `<label class="course-outline-filter"><span>${escapeHtml(label)}</span>${wrapSearchInputMarkup(`<input id="${id}" data-outline-filter="${key}" value="${escapeHtml(filters[key] || "")}" placeholder="${escapeHtml(placeholder)}" />`, Boolean(String(filters[key] || "").trim()))}</label>`).join("");
   const rows = list.rows || [];
   const table = rows.length
     ? `<div class="course-outline-list">${rows.map((row, index) => {
@@ -14389,8 +19344,8 @@ ${JSON.stringify(example, null, 2)}
 现在等待我发送课表图片或其他课表内容。收到后只按上述格式返回结果。`;
 }
 
-function localScheduleTransferActions() {
-  return `<button class="button button-soft button-small" type="button" data-action="open-local-schedule-ai-prompt">AI 批量导入</button><button class="button button-ghost button-small" type="button" data-action="open-local-schedule-batch-import">批量导入</button>`;
+function localScheduleTransferActions(buttonClass = "button button-ghost") {
+  return `<button class="${buttonClass}" type="button" data-action="open-local-schedule-ai-prompt">AI 批量导入</button><button class="${buttonClass}" type="button" data-action="open-local-schedule-batch-import">批量导入</button>`;
 }
 
 async function copyLocalScheduleTransferText(text, successMessage) {
@@ -14978,11 +19933,11 @@ function renderLocalScheduleTransferModal() {
     const missing = [];
     if (!campusCode) missing.push("默认校区");
     if (!firstWeekSunday) missing.push("第一周周日");
-    return `<div class="modal-backdrop" role="presentation"><section class="detail-modal local-transfer-modal" role="dialog" aria-modal="true" aria-label="AI 批量导入"><div class="detail-modal-head"><div><p class="eyebrow">AI BATCH IMPORT</p><h3>AI 批量导入 Prompt</h3><p class="muted">复制这段 Prompt 到其他 AI，再发送课表图片、PDF 截图或文字；最后把 AI 返回的标准 JSON 粘贴回“批量导入”。应用本身不会上传你的图片。</p></div><button class="button button-ghost detail-modal-close" type="button" data-action="close-local-schedule-transfer">关闭</button></div>${missing.length ? `<div class="local-transfer-warning"><strong>还不能生成完整 Prompt</strong><span>请先到设置页填写${escapeHtml(missing.join("和"))}，Prompt 才能包含准确的校区节次时间和日期换算基准。</span><div class="local-transfer-warning-actions"><button class="button button-primary button-small" type="button" data-action="open-local-schedule-settings">去设置</button></div></div>` : `<div class="local-transfer-context"><span>校区：${escapeHtml(campusLabel(campusCode))}</span><span>第一周周日：${escapeHtml(firstWeekSunday)}</span><span>每天第1–12节时间已按当前设置生成</span></div>`}<label class="local-transfer-field"><span>可复制的 Prompt</span><textarea id="localScheduleAiPromptText" readonly rows="18">${escapeHtml(prompt)}</textarea></label>${transfer.notice ? `<p class="local-transfer-notice" role="status">${escapeHtml(transfer.notice)}</p>` : ""}${transfer.error ? `<p class="local-form-error" role="alert">${escapeHtml(transfer.error)}</p>` : ""}<div class="schedule-export-actions local-transfer-actions"><button class="button button-ghost" type="button" data-action="close-local-schedule-transfer">关闭</button><button class="button button-ghost" type="button" data-action="select-local-schedule-ai-prompt" ${prompt ? "" : "disabled"}>手动选中</button><button class="button button-primary" type="button" data-action="copy-local-schedule-ai-prompt" ${prompt ? "" : "disabled"}>${transfer.notice ? "再次复制 Prompt" : "复制 Prompt"}</button></div></section></div>`;
+    return `<div class="modal-backdrop" role="presentation"><section class="detail-modal local-transfer-modal" role="dialog" aria-modal="true" aria-label="AI 批量导入">${SHEET_HANDLE_MARKUP}<div class="detail-modal-head"><div><p class="eyebrow">AI BATCH IMPORT</p><h3>AI 批量导入 Prompt</h3><p class="muted">复制这段 Prompt 到其他 AI，再发送课表图片、PDF 截图或文字；最后把 AI 返回的标准 JSON 粘贴回“批量导入”。应用本身不会上传你的图片。</p></div><button class="button button-ghost detail-modal-close" type="button" data-action="close-local-schedule-transfer">关闭</button></div>${missing.length ? `<div class="local-transfer-warning"><strong>还不能生成完整 Prompt</strong><span>请先到设置页填写${escapeHtml(missing.join("和"))}，Prompt 才能包含准确的校区节次时间和日期换算基准。</span><div class="local-transfer-warning-actions"><button class="button button-primary button-small" type="button" data-action="open-local-schedule-settings">去设置</button></div></div>` : `<div class="local-transfer-context"><span>校区：${escapeHtml(campusLabel(campusCode))}</span><span>第一周周日：${escapeHtml(firstWeekSunday)}</span><span>每天第1–12节时间已按当前设置生成</span></div>`}<label class="local-transfer-field"><span>可复制的 Prompt</span><textarea id="localScheduleAiPromptText" readonly rows="18">${escapeHtml(prompt)}</textarea></label>${transfer.notice ? `<p class="local-transfer-notice" role="status">${escapeHtml(transfer.notice)}</p>` : ""}${transfer.error ? `<p class="local-form-error" role="alert">${escapeHtml(transfer.error)}</p>` : ""}<div class="schedule-export-actions local-transfer-actions"><button class="button button-ghost" type="button" data-action="close-local-schedule-transfer">关闭</button><button class="button button-ghost" type="button" data-action="select-local-schedule-ai-prompt" ${prompt ? "" : "disabled"}>手动选中</button><button class="button button-primary" type="button" data-action="copy-local-schedule-ai-prompt" ${prompt ? "" : "disabled"}>${transfer.notice ? "再次复制 Prompt" : "复制 Prompt"}</button></div></section></div>`;
   }
   const preview = transfer.preview;
   const validCount = preview?.valid?.length || 0;
-  return `<div class="modal-backdrop" role="presentation"><section class="detail-modal local-transfer-modal" role="dialog" aria-modal="true" aria-label="批量导入自定义课表"><div class="detail-modal-head"><div><p class="eyebrow">LOCAL BATCH IMPORT</p><h3>批量导入自定义课表</h3><p class="muted">粘贴 AI 按 Prompt 返回的 JSON。应用会自动识别“周次 + 星期”或“具体日期”，按第一周周日换算，先预览后一次性保存；已有安排不会被删除或隐藏。</p></div><button class="button button-ghost detail-modal-close" type="button" data-action="close-local-schedule-transfer">关闭</button></div><label class="local-transfer-field"><span>AI 标准 JSON</span><textarea id="localScheduleBatchImportText" rows="10" placeholder="粘贴 JSON 或 JSON 代码块…">${escapeHtml(transfer.text || "")}</textarea></label>${transfer.error ? `<p class="local-form-error">${escapeHtml(transfer.error)}</p>` : ""}${transfer.notice ? `<p class="local-transfer-notice">${escapeHtml(transfer.notice)}</p>` : ""}${renderLocalScheduleImportPreview(preview)}<div class="schedule-export-actions"><button class="button button-ghost" type="button" data-action="close-local-schedule-transfer">取消</button>${preview ? `<button class="button button-primary" type="button" data-action="confirm-local-schedule-import" ${validCount ? "" : "disabled"}>确认导入 ${validCount} 条</button>` : `<button class="button button-primary" type="button" data-action="analyze-local-schedule-import">解析并预览</button>`}</div></section></div>`;
+  return `<div class="modal-backdrop" role="presentation"><section class="detail-modal local-transfer-modal" role="dialog" aria-modal="true" aria-label="批量导入自定义课表">${SHEET_HANDLE_MARKUP}<div class="detail-modal-head"><div><p class="eyebrow">LOCAL BATCH IMPORT</p><h3>批量导入自定义课表</h3><p class="muted">粘贴 AI 按 Prompt 返回的 JSON。应用会自动识别“周次 + 星期”或“具体日期”，按第一周周日换算，先预览后一次性保存；已有安排不会被删除或隐藏。</p></div><button class="button button-ghost detail-modal-close" type="button" data-action="close-local-schedule-transfer">关闭</button></div><label class="local-transfer-field"><span>AI 标准 JSON</span><textarea id="localScheduleBatchImportText" rows="10" placeholder="粘贴 JSON 或 JSON 代码块…">${escapeHtml(transfer.text || "")}</textarea></label>${transfer.error ? `<p class="local-form-error">${escapeHtml(transfer.error)}</p>` : ""}${transfer.notice ? `<p class="local-transfer-notice">${escapeHtml(transfer.notice)}</p>` : ""}${renderLocalScheduleImportPreview(preview)}<div class="schedule-export-actions"><button class="button button-ghost" type="button" data-action="close-local-schedule-transfer">取消</button>${preview ? `<button class="button button-primary save-button particle-save-btn" type="button" data-action="confirm-local-schedule-import" data-save-state="idle" ${validCount ? "" : "disabled"}>确认导入 ${validCount} 条</button>` : `<button class="button button-primary" type="button" data-action="analyze-local-schedule-import">解析并预览</button>`}</div></section></div>`;
 }
 
 function openLocalScheduleAiPrompt() {
@@ -15033,7 +19988,7 @@ function analyzeLocalScheduleImport() {
   render();
 }
 
-async function confirmLocalScheduleImport() {
+async function confirmLocalScheduleImport(button = null, event = null) {
   const transfer = localScheduleTransferState();
   const preview = transfer.preview;
   const candidates = (preview?.valid || []).map((row) => row.item).filter(Boolean);
@@ -15053,6 +20008,9 @@ async function confirmLocalScheduleImport() {
     render();
     return false;
   }
+  if (typeof runParticleSaveTransition === "function") {
+    await runParticleSaveTransition(button, { event, label: "已导入", holdMs: 560 });
+  }
   const conflicts = candidates.reduce((count, item) => count + (preview.rows.find((row) => row.item?.id === item.id)?.conflicts?.length || 0), 0);
   clearLocalScheduleTransfer();
   updatePersonalTermSelect();
@@ -15065,8 +20023,15 @@ async function selectDashboardView(nextView) {
   if (activeMobileNavDrag || (activeMobileNavSnap && activeMobileNavSnap.target !== Array.from(activeMobileNavSnap.nav.querySelectorAll(".mobile-nav-item")).findIndex((item) => item.dataset.view === nextView))) cancelMobileNavMotion();
   if (IS_ANDROID_APP && nextView === "course-outline") return;
   const previousView = state.view;
+  if (nextView === state.view && renderedPageView === state.view && (
+    (nextView === "scores" && currentScoreReminder() && document.querySelector?.("[data-score-reminder-scope]"))
+    || (nextView === "exams" && currentExamReminder() && document.querySelector?.("[data-exam-reminder-scope]"))
+  )) {
+    return;
+  }
   if (nextView !== state.view) {
     clearActiveModalState();
+    if (typeof requestStaggerReveal === "function") requestStaggerReveal();
   }
   prepareCampusPromptForPersonalView(nextView, previousView);
   state.view = nextView;
@@ -15075,11 +20040,12 @@ async function selectDashboardView(nextView) {
     state.curriculum.bootstrap = { status: "idle", message: "", error: "", tabId: null, reading: false };
   }
   render();
-  if (state.view === "scores" && !state.loading) {
-    // 成绩提醒只以进入成绩页后得到的最新网络结果为准。各平台都在
-    // 进入时刷新；学号与当前查询学期仍由提醒作用域严格隔离。
+  const dataAlreadyFresh = typeof hasFreshAcademicDataForCurrentTerm === "function" && hasFreshAcademicDataForCurrentTerm();
+  if (!dataAlreadyFresh && (state.view === "scores" || state.view === "exams") && !state.loading) {
+    // 成绩与考试提醒只以进入对应页面后得到的最新网络结果为准；若主页刚刚
+    // 已完成本学期完整同步，则直接复用已有结果，避免每次切页重复拉取。
     refreshAfterRouteArrival(nextView);
-  } else if (IS_ANDROID_APP && ["overview", "exams", "personal"].includes(state.view) && !state.loading) {
+  } else if (!dataAlreadyFresh && IS_ANDROID_APP && ["overview", "personal"].includes(state.view) && !state.loading) {
     // 等页面滑动结束再启动刷新，让缓存入场与接口处理各自拥有帧预算。
     refreshAfterRouteArrival(nextView);
   }
@@ -15090,6 +20056,8 @@ async function selectDashboardView(nextView) {
     if (tasks.length) await Promise.all(tasks);
   } else if (state.view === "course-outline" && !state.courseOutline.list.loaded && !state.courseOutline.list.loading && !state.courseOutline.detail) {
     loadCourseOutlineList();
+  } else if (state.view === "mooc" && !state.mooc.loading && (!state.mooc.loaded || !state.mooc.courses.length)) {
+    refreshMoocTasks({ silent: true });
   }
 }
 
@@ -15105,12 +20073,21 @@ document.getElementById("androidSessionSlot")?.addEventListener("click", (event)
   if (action === "copy-login-diagnostics") copyAndroidLoginDiagnostics();
 });
 
-elements.refresh.addEventListener("click", refresh);
+elements.refresh.addEventListener("click", () => {
+  refreshTriggeredByUser = true;
+  if (state.view === "mooc") return refreshMoocTasks({ manual: true }).finally(() => { if (!state.mooc.error) triggerRefreshSuccessMorph?.(); refreshTriggeredByUser = false; });
+  if (IS_ANDROID_APP && (state.androidLogin.status === "failed" || state.androidLogin.status === "probe")) {
+    globalThis.AndroidApi?.probeAcademicSession?.("manual-refresh");
+  }
+  return refresh().finally(() => refreshMoocTasks({ silent: true }));
+});
 document.getElementById("openPortal").addEventListener("click", openPortal);
 
 elements.content.addEventListener("toggle", (event) => {
   if (elements.content.contains && !elements.content.contains(event.target)) return;
   if (event.target?.matches?.(".ended-exams") && !state.filters.exams.trim()) state.examHistoryOpen = event.target.open;
+  if (event.target?.matches?.(".mooc-done-group") && !String(state.mooc.search || "").trim()) state.mooc.doneOpen = event.target.open;
+  if (event.target?.matches?.(".mooc-overdue-group") && !String(state.mooc.search || "").trim()) state.mooc.overdueOpen = event.target.open;
   if (event.target?.matches?.(".personal-search")) state.personalUi.searchOpen = event.target.open;
   if (event.target?.matches?.(".schedule-tools") && activeScheduleToolsMotion?.tools !== event.target) {
     state.personalUi.toolsOpen = event.target.open;
@@ -15120,6 +20097,8 @@ elements.content.addEventListener("toggle", (event) => {
 }, true);
 
 elements.content.addEventListener("input", (event) => {
+  const clearBtn = event.target?.closest?.(".search-input-wrap")?.querySelector?.(".search-clear-btn");
+  if (clearBtn) clearBtn.hidden = !String(event.target.value || "").length;
   if (event.target.id === "dayMoveFrom" || event.target.id === "dayMoveTo") {
     state.localSchedule.dayMoveDraft = {
       from: document.getElementById("dayMoveFrom")?.value || "",
@@ -15131,6 +20110,23 @@ elements.content.addEventListener("input", (event) => {
   const outlineFilter = event.target.dataset.outlineFilter;
   if (outlineFilter && state.courseOutline?.list?.filters) {
     state.courseOutline.list.filters[outlineFilter] = event.target.value;
+    return;
+  }
+  if (event.target.dataset.moocSearch) {
+    state.mooc.search = event.target.value;
+    const selectionStart = event.target.selectionStart;
+    const selectionEnd = event.target.selectionEnd;
+    window.clearTimeout(filterRenderTimer);
+    filterRenderTimer = window.setTimeout(() => {
+      render();
+      const next = document.getElementById("moocSearchInput");
+      if (next) {
+        next.focus();
+        if (typeof selectionStart === "number" && typeof next.setSelectionRange === "function") {
+          next.setSelectionRange(selectionStart, typeof selectionEnd === "number" ? selectionEnd : selectionStart);
+        }
+      }
+    }, 60);
     return;
   }
   const filter = event.target.dataset.filter;
@@ -15148,10 +20144,10 @@ elements.content.addEventListener("input", (event) => {
         }
       }
     };
-    if (filter === "curriculum") {
-      // 课程树很大，不能在每个字符输入时同步销毁并重建 input，否则输入法和光标会被打断。
+    if (filter === "curriculum" || filter === "scores" || filter === "exams" || filter === "personal") {
+      // 避免在每次击键或输入法组合期同步销毁并重建整页 DOM，保持输入流畅与光标稳定。
       window.clearTimeout(filterRenderTimer);
-      filterRenderTimer = window.setTimeout(rerender, 140);
+      filterRenderTimer = window.setTimeout(rerender, filter === "curriculum" ? 140 : 60);
     } else {
       rerender();
     }
@@ -15173,6 +20169,13 @@ elements.content.addEventListener("input", (event) => {
 elements.content.addEventListener("change", (event) => {
   if (event.target.id === "localManagerFilter") {
     state.localSchedule.filter = event.target.value || "all";
+    requestStaggerReveal();
+    render();
+    return;
+  }
+  if (event.target.id === "moocCourseFilter") {
+    state.mooc.courseFilter = event.target.value || "all";
+    requestStaggerReveal();
     render();
     return;
   }
@@ -15209,6 +20212,7 @@ elements.content.addEventListener("change", (event) => {
     return;
   }
   if (event.target.id === "personalWeekSelect") {
+    requestStaggerReveal();
     setScheduleWeekSelection("personal", event.target.value, scheduleWeekTransitionDirection("personal", event.target.value));
     return;
   }
@@ -15221,6 +20225,7 @@ elements.content.addEventListener("change", (event) => {
     return;
   }
   if (event.target.id === "allDetailWeekSelect") {
+    requestStaggerReveal();
     setScheduleWeekSelection("all-detail", event.target.value, scheduleWeekTransitionDirection("all-detail", event.target.value));
     return;
   }
@@ -15232,25 +20237,7 @@ elements.content.addEventListener("change", (event) => {
     return;
   }
   if (event.target.id === "allMode") {
-    allScheduleRequestSequence += 1;
-    allScheduleDetailRequestSequence += 1;
-    state.allRetrying = false;
-    state.allTypeCode = event.target.value;
-    state.allRows = [];
-    state.allPage = 1;
-    state.allDetail = null;
-    state.courseTransfer.selectionMode = false;
-    state.courseTransfer.selectionScope = "";
-    state.courseTransfer.selectedKeys.clear();
-    clearCourseTransferModal();
-    state.scheduleWeek["all-detail"] = "all";
-    state.scheduleWeekTransition["all-detail"] = "";
-    scheduleGridGesture = null;
-    scheduleGridEdgeArm = null;
-    state.selectedCourse = null;
-    state.allError = "";
-    state.allPendingMessage = "";
-    render();
+    setAllScheduleTypeCode(event.target.value);
     return;
   }
   if (event.target.id === "allTermSelect") {
@@ -15285,17 +20272,20 @@ elements.content.addEventListener("change", (event) => {
   }
   if (event.target.id === "curriculumMode") {
     state.curriculum.mode = event.target.value;
+    requestStaggerReveal();
     render();
     return;
   }
   if (event.target.id === "curriculumSemesterSelect") {
     state.curriculum.semester = event.target.value;
+    requestStaggerReveal();
     render();
     return;
   }
   if (event.target.id === "curriculumPendingOnly") {
     state.curriculum.pendingOnly = event.target.checked;
     state.curriculum.expanded = {};
+    requestStaggerReveal();
     render();
     return;
   }
@@ -15336,7 +20326,7 @@ elements.content.addEventListener("change", (event) => {
   }
 });
 
-function saveCampusSettingAction(button, event, action) {
+async function saveCampusSettingAction(button, event, action) {
   const select = document.getElementById(action === "save-campus-prompt" ? "campusPromptSelect" : "campusSettingSelect");
   const code = normalizeCampusCode(select?.value);
   if (action === "save-campus-prompt" && !code) {
@@ -15344,6 +20334,9 @@ function saveCampusSettingAction(button, event, action) {
     return;
   }
   state.campus.code = persistCampusCode(code);
+  if (action === "save-campus-prompt" && typeof runParticleSaveTransition === "function") {
+    await runParticleSaveTransition(button, { event, label: "已保存", holdMs: 560 });
+  }
   state.campus.promptOpen = false;
   setNotice(code ? `已设置默认校区：${campusLabel(code)}。` : "已清除默认校区。", "success");
   render();
@@ -15385,15 +20378,32 @@ function reloadCurriculumAction() {
   return IS_ANDROID_APP ? loadCurriculumPlans() : startCurriculumBootstrap();
 }
 
-function dayMoveActionHandler(button, event, action) {
-  return handleDayMoveAction(action, button);
+function dayMoveActionHandler(button, event, action = button?.dataset?.action || "") {
+  const resolvedAction = action || button?.dataset?.action || "";
+  if (resolvedAction === "delete-day-move") {
+    openConfirmDialog({
+      title: "删除这条调课规则？",
+      message: "删除后将立即恢复该日期的原有课表安排。",
+      confirmLabel: "滑动删除并恢复",
+      confirmingLabel: "正在恢复…",
+      doneLabel: "已恢复",
+      cancelLabel: "取消",
+      onConfirm: () => handleDayMoveAction("delete-day-move", button, event)
+    });
+    return;
+  }
+  return handleDayMoveAction(resolvedAction, button, event);
 }
 
 // 内容区所有 data-action 按钮的唯一入口。处理函数签名为 (button, event, action)；
 // 未在表中登记的动作交给 handleContentNavigation（页面切换与默认重绘）。
 const contentActionHandlers = {
   ...localScheduleActionHandlers,
-  "save-campus-setting": saveCampusSettingAction,
+  "save-campus-setting": async (button, event, action) => {
+    triggerSaveButtonMorph?.("save-campus-setting", "saving");
+    await saveCampusSettingAction(button, event, action);
+    triggerSaveButtonMorph?.("save-campus-setting", "saved");
+  },
   "save-campus-prompt": saveCampusSettingAction,
   "dismiss-campus-prompt": () => {
     state.campus.promptOpen = false;
@@ -15441,6 +20451,7 @@ const contentActionHandlers = {
   "back-course-outline": () => {
     courseOutlineDetailRequestSequence += 1;
     state.courseOutline.detail = null;
+    requestStaggerReveal();
     render();
   },
   "refresh-course-outline-detail": () => {
@@ -15456,6 +20467,10 @@ const contentActionHandlers = {
   "schedule-density": (button) => {
     writeStoredSetting("zhizhang.scheduleDensity", button.dataset.density === "overview" ? "overview" : "readable");
     render();
+  },
+  "select-all-mode": (button) => {
+    const code = button.dataset.allTypeCode || "";
+    if (code && code !== state.allTypeCode) setAllScheduleTypeCode(code);
   },
   "open-day-moves": dayMoveActionHandler,
   "close-day-moves": dayMoveActionHandler,
@@ -15473,10 +20488,11 @@ const contentActionHandlers = {
   },
   "select-local-schedule-ai-prompt": () => selectLocalScheduleAiPrompt(),
   "analyze-local-schedule-import": () => analyzeLocalScheduleImport(),
-  "confirm-local-schedule-import": () => confirmLocalScheduleImport(),
+  "confirm-local-schedule-import": (button, event) => confirmLocalScheduleImport(button, event),
   "open-local-schedule-settings": () => {
     clearLocalScheduleTransfer();
     state.view = "settings";
+    requestStaggerReveal();
     render();
   },
   "close-local-schedule-transfer": () => {
@@ -15529,7 +20545,10 @@ const contentActionHandlers = {
   "toggle-course-selection": () => {},
   "toggle-course-selection-all": () => {},
   "confirm-schedule-image-export": () => exportScheduleImage(),
-  "refresh": () => refresh(),
+  "refresh": () => {
+    refreshTriggeredByUser = true;
+    return refresh();
+  },
   "return-current-term": () => selectPersonalQueryTerm(personalQueryTermContext().currentCode, { followCurrent: true }),
   "clear-personal-filter": () => {
     state.filters.personal = "";
@@ -15537,14 +20556,164 @@ const contentActionHandlers = {
     render();
     elements.content.querySelector?.('[data-filter="personal"]')?.focus();
   },
+  "clear-search-input": (button) => {
+    const wrap = button?.closest?.(".search-input-wrap");
+    const input = wrap?.querySelector?.("input");
+    if (!input) return;
+    input.value = "";
+    button.hidden = true;
+    if (input.dataset?.moocSearch) {
+      state.mooc.search = "";
+      render();
+      document.getElementById("moocSearchInput")?.focus();
+      return;
+    }
+    const filterKey = input.dataset?.filter;
+    if (filterKey && Object.prototype.hasOwnProperty.call(state.filters, filterKey)) {
+      state.filters[filterKey] = "";
+      render();
+      elements.content.querySelector?.(`[data-filter="${filterKey}"]`)?.focus();
+      return;
+    }
+    const outlineKey = input.dataset?.outlineFilter;
+    if (outlineKey && state.courseOutline?.list?.filters) {
+      state.courseOutline.list.filters[outlineKey] = "";
+      input.focus();
+      return;
+    }
+    if (input.id === "allKeyword") state.filters.allKeyword = "";
+    if (input.id === "allCode") state.filters.allCode = "";
+    if (input.id === "allName") state.filters.allName = "";
+    input.focus();
+  },
+  "set-theme-mode": (button) => setThemeMode(button?.dataset?.themeValue || "system", button),
+  "select-gpa-band": (button) => {
+    const band = button?.dataset?.band || "";
+    state.scoresBandFilter = state.scoresBandFilter === band ? "" : band;
+    render();
+  },
+  "toggle-notification-stack": () => {
+    state.overviewNotificationsExpanded = !state.overviewNotificationsExpanded;
+    render();
+  },
+  "close-notification-modal": () => {
+    state.notificationModalOpen = false;
+    render();
+  },
+  "prev-personal-week": () => {
+    const current = scheduleWeekValue("personal");
+    if (current === "all") {
+      const target = defaultPersonalScheduleWeek();
+      return setScheduleWeekSelection("personal", target === "all" ? "1" : target, "previous");
+    }
+    return changeScheduleWeekBy("personal", -1);
+  },
+  "next-personal-week": () => {
+    const current = scheduleWeekValue("personal");
+    if (current === "all") {
+      const target = defaultPersonalScheduleWeek();
+      return setScheduleWeekSelection("personal", target === "all" ? "1" : target, "next");
+    }
+    return changeScheduleWeekBy("personal", 1);
+  },
+  "select-personal-week": (button) => {
+    const week = String(button?.dataset?.week || "").trim();
+    if (!week) return false;
+    return setScheduleWeekSelection("personal", week, scheduleWeekTransitionDirection("personal", week));
+  },
   "view-settings": () => {
     state.selectedCourse = null;
     state.selectedCourseScope = "personal";
     state.view = "settings";
+    requestStaggerReveal();
     render();
   },
-  "clear-personal-cache": () => clearPersonalCache(),
-  "save-current-term": () => saveManualCurrentTerm(),
+  "clear-personal-cache": () => {
+    openConfirmDialog({
+      title: "清除教务数据缓存？",
+      message: "只清除本机离线缓存的课表、成绩与考试数据，不影响自定义安排。",
+      confirmLabel: "滑动清除缓存",
+      confirmingLabel: "正在清除…",
+      doneLabel: "已清除",
+      cancelLabel: "取消",
+      onConfirm: () => clearPersonalCache()
+    });
+  },
+  "clear-mooc-cache": () => {
+    openConfirmDialog({
+      title: "清除慕课缓存？",
+      message: "清除本机缓存的课程与任务进度，已保存的慕课账号不受影响。",
+      confirmLabel: "滑动清除缓存",
+      confirmingLabel: "正在清除…",
+      doneLabel: "已清除",
+      cancelLabel: "取消",
+      onConfirm: () => clearMoocCache()
+    });
+  },
+  "refresh-mooc": () => refreshMoocTasks({ manual: true }),
+  "open-mooc-login": () => openMoocSafeUrl(MOOC_LOGIN_URL),
+  "open-mooc-account-modal": () => {
+    state.moocAuth.modalOpen = true;
+    state.moocAuth.error = "";
+    render();
+  },
+  "close-mooc-account-modal": () => {
+    state.moocAuth.modalOpen = false;
+    state.moocAuth.error = "";
+    render();
+  },
+  "save-mooc-credentials": async (button, event) => {
+    triggerSaveButtonMorph?.("save-mooc-credentials", "saving");
+    const ok = await saveMoocAccountCredentials({
+      account: document.getElementById("moocAccountInput")?.value || "",
+      password: document.getElementById("moocPasswordInput")?.value || "",
+      autoLogin: document.getElementById("moocAutoLoginCheck")?.checked !== false,
+      andLogin: false,
+      button,
+      event
+    });
+    if (ok) triggerSaveButtonMorph?.("save-mooc-credentials", "saved");
+    else triggerSaveButtonMorph?.("save-mooc-credentials", "idle");
+    return ok;
+  },
+  "save-and-login-mooc": (button, event) => saveMoocAccountCredentials({
+    account: document.getElementById("moocAccountInput")?.value || "",
+    password: document.getElementById("moocPasswordInput")?.value || "",
+    autoLogin: document.getElementById("moocAutoLoginCheck")?.checked !== false,
+    andLogin: true,
+    button,
+    event
+  }),
+  "clear-mooc-credentials": () => {
+    openConfirmDialog({
+      title: "清除已保存的慕课账号？",
+      message: "将从本机安全存储中移除中国大学 MOOC 账号与密码，后续需要重新登录。",
+      confirmLabel: "滑动清除账号",
+      confirmingLabel: "正在清除…",
+      doneLabel: "已清除",
+      cancelLabel: "取消",
+      onConfirm: () => clearMoocAccountCredentials()
+    });
+  },
+  "auto-login-mooc": () => triggerMoocAutoLogin({ background: false }),
+  "open-mooc-url": (button) => openMoocSafeUrl(button?.dataset?.moocUrl || MOOC_HOME_URL),
+  "toggle-mooc-manual-done": (button, event) => handleMoocManualDoneAction(button, event),
+  "mark-mooc-done-from-reminder": (button) => setMoocTaskManualDone(Number(button?.dataset?.moocTid || 0), true, button?.dataset?.moocPhase || ""),
+  "cancel-confirm-dialog": () => cancelConfirmDialog(),
+  "accept-confirm-dialog": () => acceptConfirmDialog(),
+  "set-mooc-filter": (button) => {
+    const nextFilter = button?.dataset?.moocFilter || "todo";
+    if (state.mooc.filter !== nextFilter) requestStaggerReveal();
+    state.mooc.filter = nextFilter;
+    render();
+  },
+  "acknowledge-mooc-reminder": () => acknowledgeCurrentMoocReminder(),
+  "go-mooc-from-reminder": () => acknowledgeCurrentMoocReminder({ navigate: true }),
+  "save-current-term": async () => {
+    triggerSaveButtonMorph?.("save-current-term", "saving");
+    await saveManualCurrentTerm();
+    triggerSaveButtonMorph?.("save-current-term", "saved");
+  },
   "sync-current-term": () => syncCurrentTermFromSchool(),
   "schedule-days": () => switchPersonalScheduleDisplay("days"),
   "schedule-week": () => {
@@ -15553,7 +20722,7 @@ const contentActionHandlers = {
     if (!state.scheduleWeek.personal) state.scheduleWeek.personal = defaultPersonalScheduleWeek();
     switchPersonalScheduleDisplay("week");
   },
-  "save-calendar-settings": () => {
+  "save-calendar-settings": async (button, event) => {
     const input = document.getElementById("firstWeekStartInput");
     const value = input?.value || "";
     const date = normalizeCalendarDate(value);
@@ -15561,9 +20730,23 @@ const contentActionHandlers = {
       setNotice("第一周的第一天必须是周日，请重新选择日期。", "error");
       return;
     }
+    triggerSaveButtonMorph?.("save-calendar-settings", "saved");
+    if (typeof runParticleSaveTransition === "function") {
+      await runParticleSaveTransition(button, { event, label: "已保存", holdMs: 560 });
+    }
     resetPersonalCalendarAndShowSchedule(value, value ? "学周设置已保存，课表已按周日重新计算。" : CALENDAR_CLEARED_NOTICE);
   },
-  "clear-calendar-settings": () => resetPersonalCalendarAndShowSchedule("", CALENDAR_CLEARED_NOTICE),
+  "clear-calendar-settings": () => {
+    openConfirmDialog({
+      title: "清除教学周日期？",
+      message: "清除第一周周日后，系统将无法自动换算当前教学周。",
+      confirmLabel: "滑动清除日期",
+      confirmingLabel: "正在清除…",
+      doneLabel: "已清除",
+      cancelLabel: "取消",
+      onConfirm: () => resetPersonalCalendarAndShowSchedule("", CALENDAR_CLEARED_NOTICE)
+    });
+  },
   "close-course": () => {
     sportProjectRequestSequence += 1;
     state.selectedCourse = null;
@@ -15575,6 +20758,7 @@ const contentActionHandlers = {
     render();
   },
   "acknowledge-new-scores": () => acknowledgeCurrentScoreReminder(),
+  "acknowledge-new-exams": () => acknowledgeCurrentExamReminder(),
   "show-score-detail": (button) => openScoreDetail(Number(button.dataset.scoreIndex)),
   "retry-score-detail": () => openScoreDetail(state.data.scores.indexOf(state.scoreDetail?.row)),
   "close-curriculum-course": () => {
@@ -15608,6 +20792,7 @@ const contentActionHandlers = {
     state.selectedCourse = null;
     state.selectedCourseScope = "personal";
     state.allDetail = null;
+    requestStaggerReveal();
     render();
   },
   "show-course": (button) => {
@@ -15629,6 +20814,7 @@ const contentActionHandlers = {
       state.allPage = page;
       state.allDetail = null;
       state.selectedCourse = null;
+      requestStaggerReveal();
       render();
     }
   },
@@ -15653,15 +20839,17 @@ function setAllCurriculumTreeNodes(open) {
   render();
 }
 
-const CONTENT_VIEW_ACTIONS = ["view-scores", "view-curriculum", "view-course-outline", "view-exams", "view-personal", "view-all"];
+const CONTENT_VIEW_ACTIONS = ["view-scores", "view-curriculum", "view-course-outline", "view-exams", "view-mooc", "view-personal", "view-all"];
 
 // 页面切换动作，以及任何未登记的动作：切换视图（如有）后重绘，并补齐目标页需要的首次加载。
 async function handleContentNavigation(action) {
   if (CONTENT_VIEW_ACTIONS.includes(action)) {
     state.selectedCourse = null;
     state.selectedCourseScope = "personal";
+    requestStaggerReveal();
   }
   if (action === "view-scores") state.view = "scores";
+  if (action === "view-mooc") state.view = "mooc";
   if (action === "view-curriculum" && !IS_ANDROID_APP) {
     state.view = "curriculum";
     invalidateCurriculum();
@@ -15678,11 +20866,14 @@ async function handleContentNavigation(action) {
   }
   if (action === "view-all") state.view = "all";
   render();
-  if (action === "view-scores" && !state.loading) {
+  if ((action === "view-scores" || action === "view-exams") && !state.loading) {
     await refresh();
   }
   if (state.view === "course-outline" && !state.courseOutline.list.loaded && !state.courseOutline.list.loading) {
     loadCourseOutlineList();
+  }
+  if (state.view === "mooc" && (!state.mooc.loaded || (!state.mooc.courses.length && !state.mooc.loading))) {
+    refreshMoocTasks({ silent: true });
   }
   if (state.view === "all") {
     const tasks = [];
@@ -15713,9 +20904,28 @@ elements.content.addEventListener("click", async (event) => {
       }, 0);
     }
   }
+  const disclosureSummary = event.target.closest?.("details > summary");
+  if (disclosureSummary && !event.target.closest?.(".schedule-tools > summary")) {
+    const detailsEl = disclosureSummary.parentElement;
+    if (detailsEl && typeof animateSmoothDetailsToggle === "function" && animateSmoothDetailsToggle(detailsEl, event)) {
+      return;
+    }
+  }
   if (event.target.classList.contains("modal-backdrop")) {
+    if (event.target.dataset.confirmModal) {
+      cancelConfirmDialog();
+      return;
+    }
     if (event.target.dataset.scoreReminderScope) {
       acknowledgeCurrentScoreReminder();
+      return;
+    }
+    if (event.target.dataset.examReminderScope) {
+      acknowledgeCurrentExamReminder();
+      return;
+    }
+    if (event.target.dataset.moocReminderScope) {
+      acknowledgeCurrentMoocReminder();
       return;
     }
     clearActiveModalState();
@@ -15837,8 +21047,28 @@ elements.content.addEventListener("touchcancel", () => {
 setConnection("正在连接教务系统", "loading");
 globalThis.__refreshDashboard = refresh;
 globalThis.__handleAndroidBack = () => {
+  if (typeof isCustomSelectOpen === "function" && isCustomSelectOpen()) {
+    closeCustomSelectPicker();
+    return true;
+  }
+  if (isCommandPaletteOpen()) {
+    closeCommandPalette();
+    return true;
+  }
+  if (state.confirmDialog) {
+    cancelConfirmDialog();
+    return true;
+  }
   if (currentScoreReminder()) {
     acknowledgeCurrentScoreReminder();
+    return true;
+  }
+  if (currentExamReminder()) {
+    acknowledgeCurrentExamReminder();
+    return true;
+  }
+  if (currentMoocReminder()) {
+    acknowledgeCurrentMoocReminder();
     return true;
   }
   if (hasActiveModalState()) {
@@ -15853,11 +21083,1831 @@ globalThis.__handleAndroidBack = () => {
   }
   if (state.view !== "overview") {
     state.view = "overview";
+    requestStaggerReveal();
     render();
     return true;
   }
   return false;
 };
+
+/* -------------------------------------------------------------------------
+ * KokonutUI Interactive Motion & Component Upgrades
+ * ---------------------------------------------------------------------- */
+let refreshTriggeredByUser = false;
+let refreshSuccessTimer = 0;
+
+function triggerRefreshSuccessMorph() {
+  const btn = elements.refresh || document.getElementById("refreshButton");
+  if (!btn?.classList) return;
+  window.clearTimeout(refreshSuccessTimer);
+  btn.classList.remove("is-refreshing");
+  btn.classList.add("is-refresh-success");
+  btn.setAttribute?.("aria-label", "数据已刷新");
+  refreshSuccessTimer = window.setTimeout(() => {
+    btn.classList.remove("is-refresh-success");
+    btn.setAttribute?.("aria-label", state.loading ? "正在同步数据" : "刷新数据");
+    refreshSuccessTimer = 0;
+  }, 1100);
+}
+
+let activeSaveFeedback = null;
+let saveFeedbackTimer = 0;
+const SAVE_CHECK_SVG = '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 13l4 4L19 7"/></svg>';
+
+let activeSaveburstTimer = 0;
+
+function triggerSaveButtonMorph(action, phase = "saved") {
+  window.clearTimeout(saveFeedbackTimer);
+  if (phase === "idle") {
+    activeSaveFeedback = null;
+    syncSaveButtonsState();
+    return;
+  }
+  activeSaveFeedback = { action, phase, until: Date.now() + 1400 };
+  syncSaveButtonsState();
+  if (phase === "saved" && interfaceMotionEnabled()) {
+    const btns = elements.content?.querySelectorAll?.(`.particle-save-btn[data-action="${action}"]`);
+    btns?.forEach?.((btn) => {
+      if (btn.dataset?.particleSaving !== "1") {
+        btn.classList?.add("is-particle-bursting");
+        spawnParticleBurst(btn, { count: 16 });
+        window.clearTimeout(activeSaveburstTimer);
+        activeSaveburstTimer = window.setTimeout(() => btn.classList?.remove("is-particle-bursting"), 620);
+      }
+    });
+  }
+  if (phase === "saved") {
+    saveFeedbackTimer = window.setTimeout(() => {
+      if (activeSaveFeedback?.action === action) {
+        activeSaveFeedback = null;
+        syncSaveButtonsState();
+      }
+    }, 1400);
+  }
+}
+
+async function runParticleSaveTransition(button, { event = null, label = "已保存", holdMs = 560 } = {}) {
+  if (!button?.getBoundingClientRect || !interfaceMotionEnabled() || event?.isTrusted === false
+      || typeof globalThis.requestAnimationFrame !== "function") {
+    return;
+  }
+  if (button.dataset) {
+    if (!button.dataset.idleLabel) button.dataset.idleLabel = button.textContent || "";
+    button.dataset.particleSaving = "1";
+    button.dataset.saveState = "saved";
+  }
+  button.disabled = true;
+  button.classList?.remove("is-saving");
+  button.classList?.add("is-saved", "is-particle-bursting");
+  if ("innerHTML" in button) {
+    button.innerHTML = `${SAVE_CHECK_SVG}<span>${escapeHtml(label)}</span>`;
+  }
+  spawnParticleBurst(button, { count: 16 });
+  await new Promise((resolve) => window.setTimeout(resolve, Math.max(240, Number(holdMs) || 560)));
+  if (button.dataset) delete button.dataset.particleSaving;
+  if (button.isConnected !== false) {
+    button.disabled = false;
+    button.classList?.remove("is-particle-bursting");
+  }
+}
+
+function syncSaveButtonsState() {
+  const buttons = elements.content?.querySelectorAll?.(".save-button[data-action]");
+  if (!buttons?.length) return;
+  const active = activeSaveFeedback && Date.now() < activeSaveFeedback.until ? activeSaveFeedback : null;
+  for (let i = 0; i < buttons.length; i += 1) {
+    const btn = buttons[i];
+    if (!btn.dataset.idleLabel) btn.dataset.idleLabel = btn.textContent || "";
+    const isMatch = active && btn.dataset.action === active.action;
+    btn.classList.toggle("is-saving", Boolean(isMatch && active.phase === "saving"));
+    btn.classList.toggle("is-saved", Boolean(isMatch && active.phase === "saved"));
+    btn.dataset.saveState = isMatch ? active.phase : "idle";
+    if (isMatch && active.phase === "saving") btn.textContent = "保存中…";
+    else if (isMatch && active.phase === "saved") btn.innerHTML = `${SAVE_CHECK_SVG}<span>已保存</span>`;
+    else if (btn.dataset.idleLabel && btn.textContent !== btn.dataset.idleLabel) btn.textContent = btn.dataset.idleLabel;
+  }
+}
+
+const HOLD_CONFIRM_MS = 1050;
+let activeHoldButtonState = null;
+let holdBypassButton = null;
+let suppressHoldClickUntil = 0;
+
+function shouldExecuteHoldActionImmediately(button, event) {
+  if (globalThis.__bypassHoldForTest) return true;
+  if (!event || event.isTrusted === false) return true;
+  if (event.detail === 0) return true;
+  if (button && button === holdBypassButton) {
+    holdBypassButton = null;
+    return true;
+  }
+  if (!button?.classList?.contains?.("hold-button")) return true;
+  if (Date.now() >= suppressHoldClickUntil) {
+    setNotice("请按住按钮约 1 秒以确认清除。", "info");
+  }
+  return false;
+}
+
+function bindHoldButtons() {
+  if (typeof document.addEventListener !== "function") return;
+  const cancelHold = (drain = true) => {
+    const hold = activeHoldButtonState;
+    activeHoldButtonState = null;
+    if (!hold) return;
+    if (hold.frame) globalThis.cancelAnimationFrame?.(hold.frame);
+    const { button, labelEl, origLabel, progress } = hold;
+    button.classList?.remove("is-holding");
+    if (labelEl) labelEl.textContent = origLabel;
+    if (!drain || !interfaceMotionEnabled() || typeof globalThis.requestAnimationFrame !== "function") {
+      button.style?.setProperty?.("--hold-progress", "0");
+      return;
+    }
+    let current = progress;
+    let last = performance?.now?.() ?? Date.now();
+    const drainStep = (now) => {
+      const t = now || Date.now();
+      const dt = Math.min(0.05, Math.max(0.001, (t - last) / 1000));
+      last = t;
+      current = Math.max(0, current - 8.4 * dt);
+      button.style?.setProperty?.("--hold-progress", current.toFixed(3));
+      if (current > 0 && button.isConnected !== false) globalThis.requestAnimationFrame(drainStep);
+    };
+    globalThis.requestAnimationFrame(drainStep);
+  };
+  document.addEventListener("pointerdown", (event) => {
+    if (event.isPrimary === false || (event.button != null && event.button !== 0)) return;
+    const button = event.target?.closest?.(".hold-button");
+    if (!button || button.disabled) return;
+    cancelHold(false);
+    const labelEl = button.querySelector?.(".hold-button-label");
+    const origLabel = labelEl?.textContent || button.textContent || "";
+    const hold = {
+      button,
+      labelEl,
+      origLabel,
+      pointerId: event.pointerId,
+      startTime: performance?.now?.() ?? Date.now(),
+      progress: 0,
+      frame: 0
+    };
+    activeHoldButtonState = hold;
+    button.classList?.add("is-holding");
+    if (labelEl) labelEl.textContent = "继续按住以确认";
+    const step = () => {
+      if (activeHoldButtonState !== hold || button.isConnected === false) return;
+      const now = performance?.now?.() ?? Date.now();
+      hold.progress = Math.min(1, (now - hold.startTime) / HOLD_CONFIRM_MS);
+      button.style?.setProperty?.("--hold-progress", hold.progress.toFixed(3));
+      if (hold.progress >= 1) {
+        activeHoldButtonState = null;
+        button.classList?.remove("is-holding");
+        button.classList?.add("is-confirmed");
+        if (labelEl) labelEl.textContent = origLabel;
+        holdBypassButton = button;
+        suppressHoldClickUntil = Date.now() + 450;
+        const action = button.dataset?.action || button.dataset?.holdAction;
+        if (action && typeof contentActionHandlers?.[action] === "function") {
+          contentActionHandlers[action](button, { isTrusted: true, detail: 1 });
+        }
+        window.setTimeout(() => button.classList?.remove("is-confirmed"), 600);
+        return;
+      }
+      if (typeof globalThis.requestAnimationFrame === "function") {
+        hold.frame = globalThis.requestAnimationFrame(step);
+      }
+    };
+    if (typeof globalThis.requestAnimationFrame === "function") {
+      hold.frame = globalThis.requestAnimationFrame(step);
+    }
+  });
+  const endHold = (event) => {
+    if (!activeHoldButtonState || event.pointerId !== activeHoldButtonState.pointerId) return;
+    suppressHoldClickUntil = Date.now() + 350;
+    cancelHold(true);
+  };
+  document.addEventListener("pointerup", endHold, { passive: true });
+  document.addEventListener("pointercancel", endHold, { passive: true });
+  document.addEventListener("pointerleave", endHold, { passive: true, capture: true });
+}
+
+function spawnParticleBurst(button, { count = 16, colors = null } = {}) {
+  if (!interfaceMotionEnabled() || !button?.getBoundingClientRect || !document.body?.appendChild
+      || typeof document.createElement !== "function" || typeof globalThis.requestAnimationFrame !== "function") return;
+  const canvas = document.createElement("canvas");
+  if (!canvas.getContext) return;
+  const ctx = canvas.getContext("2d");
+  if (!ctx) return;
+  const vw = Number(globalThis.innerWidth) || 800;
+  const vh = Number(globalThis.innerHeight) || 600;
+  const dpr = Math.min(2, Number(globalThis.devicePixelRatio) || 1);
+  canvas.className = "kokonut-particle-canvas";
+  canvas.dataset.particleCanvas = "1";
+  canvas.width = Math.round(vw * dpr);
+  canvas.height = Math.round(vh * dpr);
+  ctx.scale(dpr, dpr);
+  document.body.appendChild(canvas);
+  const rect = button.getBoundingClientRect();
+  const cx = rect.left + rect.width / 2;
+  const cy = rect.top + rect.height / 2;
+  const palette = Array.isArray(colors) && colors.length ? colors : ["#10B981", "#F97316", "#6366F1", "#18181B", "#34D399"];
+  const n = Math.max(8, Math.min(24, Number(count) || 16));
+  const particles = Array.from({ length: n }, (_, idx) => {
+    const angle = (Math.PI * 2 * idx) / n + (Math.random() - 0.5) * 0.35;
+    const speed = 2.2 + Math.random() * 3.4;
+    return {
+      x: cx,
+      y: cy,
+      vx: Math.cos(angle) * speed,
+      vy: Math.sin(angle) * speed - 1.4,
+      r: 2.2 + Math.random() * 2.2,
+      color: palette[idx % palette.length]
+    };
+  });
+  const startedAt = performance?.now?.() ?? Date.now();
+  let last = startedAt;
+  const duration = 650;
+  const frame = (now) => {
+    const nowTs = now || Date.now();
+    const elapsed = nowTs - startedAt;
+    const dt = Math.min(0.05, Math.max(0.001, (nowTs - last) / 1000));
+    last = nowTs;
+    const stepScale = dt * 60;
+    const t = Math.min(1, elapsed / duration);
+    ctx.clearRect(0, 0, vw, vh);
+    ctx.globalAlpha = Math.max(0, 1 - t * t);
+    for (let i = 0; i < particles.length; i += 1) {
+      const p = particles[i];
+      p.x += p.vx * stepScale;
+      p.y += p.vy * stepScale;
+      p.vy += 0.14 * stepScale;
+      ctx.fillStyle = p.color;
+      ctx.beginPath();
+      ctx.arc(p.x, p.y, p.r * (1 - t * 0.45), 0, Math.PI * 2);
+      ctx.fill();
+    }
+    if (t < 1 && canvas.isConnected !== false) {
+      globalThis.requestAnimationFrame(frame);
+    } else {
+      canvas.remove?.();
+    }
+  };
+  globalThis.requestAnimationFrame(frame);
+}
+
+let activeSlideConfirm = null;
+let slideConfirmSpringFrame = 0;
+
+function completeSlideToConfirm(track) {
+  if (!track || track.classList?.contains("is-confirming") || track.classList?.contains("is-done")) return;
+  const dialog = state.confirmDialog;
+  if (!dialog) return;
+  if (slideConfirmSpringFrame) {
+    globalThis.cancelAnimationFrame?.(slideConfirmSpringFrame);
+    slideConfirmSpringFrame = 0;
+  }
+  const thumb = track.querySelector?.("[data-slide-thumb]");
+  const maxX = Math.max(0, (track.clientWidth || track.getBoundingClientRect?.().width || 240) - (thumb?.offsetWidth || 44) - 8);
+  track.classList?.remove("is-dragging", "is-threshold");
+  track.classList?.add("is-confirming");
+  track.style?.setProperty?.("--slide-x", `${maxX.toFixed(1)}px`);
+  track.style?.setProperty?.("--slide-progress", "1");
+  track.setAttribute?.("aria-valuenow", "100");
+  const statusEl = track.querySelector?.("[data-slide-status]");
+  if (statusEl) statusEl.textContent = dialog.confirmingLabel || "正在处理…";
+  const finishNow = () => {
+    if (track.isConnected !== false) {
+      track.classList?.remove("is-confirming");
+      track.classList?.add("is-done");
+      if (statusEl) statusEl.textContent = dialog.doneLabel || "已确认";
+      if (interfaceMotionEnabled()) spawnParticleBurst(thumb || track, { count: 14, colors: ["#10B981", "#34D399", "#F43F5E", "#FAFAFA"] });
+    }
+    const waitMs = interfaceMotionEnabled() ? 320 : 0;
+    if (waitMs > 0) {
+      window.setTimeout(() => { acceptConfirmDialog(); }, waitMs);
+    } else {
+      acceptConfirmDialog();
+    }
+  };
+  if (interfaceMotionEnabled()) window.setTimeout(finishNow, 110);
+  else finishNow();
+}
+
+function bindSlideToConfirm() {
+  if (typeof document.addEventListener !== "function") return;
+  const springBack = (track, startX, maxX) => {
+    if (slideConfirmSpringFrame) globalThis.cancelAnimationFrame?.(slideConfirmSpringFrame);
+    if (!interfaceMotionEnabled() || typeof globalThis.requestAnimationFrame !== "function" || startX <= 1) {
+      track.style?.setProperty?.("--slide-x", "0px");
+      track.style?.setProperty?.("--slide-progress", "0");
+      track.setAttribute?.("aria-valuenow", "0");
+      track.classList?.remove("is-threshold");
+      return;
+    }
+    let x = startX;
+    let vx = 0;
+    let last = performance?.now?.() ?? Date.now();
+    const step = (now) => {
+      const t = now || Date.now();
+      const dt = Math.min(0.032, Math.max(0.001, (t - last) / 1000)) / 2;
+      last = t;
+      for (let i = 0; i < 2; i += 1) {
+        const ax = -380 * x - 28 * vx;
+        vx += ax * dt;
+        x += vx * dt;
+      }
+      if (x < 0.5 && Math.abs(vx) < 8 || track.isConnected === false) {
+        slideConfirmSpringFrame = 0;
+        track.style?.setProperty?.("--slide-x", "0px");
+        track.style?.setProperty?.("--slide-progress", "0");
+        track.setAttribute?.("aria-valuenow", "0");
+        track.classList?.remove("is-threshold");
+        return;
+      }
+      const clampedX = Math.max(0, x);
+      const progress = Math.max(0, Math.min(1, clampedX / Math.max(1, maxX)));
+      track.style?.setProperty?.("--slide-x", `${clampedX.toFixed(1)}px`);
+      track.style?.setProperty?.("--slide-progress", progress.toFixed(3));
+      track.setAttribute?.("aria-valuenow", String(Math.round(progress * 100)));
+      slideConfirmSpringFrame = globalThis.requestAnimationFrame(step);
+    };
+    slideConfirmSpringFrame = globalThis.requestAnimationFrame(step);
+  };
+
+  document.addEventListener("pointerdown", (event) => {
+    if (event.isPrimary === false || (event.button != null && event.button !== 0)) return;
+    const track = event.target?.closest?.("[data-slide-confirm='1']");
+    if (!track || track.classList?.contains("is-confirming") || track.classList?.contains("is-done")) return;
+    if (slideConfirmSpringFrame) {
+      globalThis.cancelAnimationFrame?.(slideConfirmSpringFrame);
+      slideConfirmSpringFrame = 0;
+    }
+    const thumb = track.querySelector?.("[data-slide-thumb]");
+    const trackWidth = track.clientWidth || track.getBoundingClientRect?.().width || 240;
+    const thumbWidth = thumb?.offsetWidth || 44;
+    const maxX = Math.max(1, trackWidth - thumbWidth - 8);
+    track.classList?.add("is-dragging");
+    try { track.setPointerCapture?.(event.pointerId); } catch { /* ignore */ }
+    activeSlideConfirm = { track, thumb, pointerId: event.pointerId, startX: event.clientX, maxX, x: 0, progress: 0 };
+  }, { passive: true });
+
+  document.addEventListener("pointermove", (event) => {
+    const drag = activeSlideConfirm;
+    if (!drag || event.pointerId !== drag.pointerId) return;
+    event.preventDefault?.();
+    const x = Math.max(0, Math.min(drag.maxX, event.clientX - drag.startX));
+    const progress = x / drag.maxX;
+    drag.x = x;
+    drag.progress = progress;
+    drag.track.style?.setProperty?.("--slide-x", `${x.toFixed(1)}px`);
+    drag.track.style?.setProperty?.("--slide-progress", progress.toFixed(3));
+    drag.track.setAttribute?.("aria-valuenow", String(Math.round(progress * 100)));
+    drag.track.classList?.toggle?.("is-threshold", progress >= 0.86);
+  }, { passive: false });
+
+  const endSlide = (event) => {
+    const drag = activeSlideConfirm;
+    if (!drag || event.pointerId !== drag.pointerId) return;
+    activeSlideConfirm = null;
+    drag.track.classList?.remove("is-dragging");
+    try { if (drag.track.hasPointerCapture?.(drag.pointerId)) drag.track.releasePointerCapture(drag.pointerId); } catch { /* ignore */ }
+    if (event.type === "pointerup" && drag.progress >= 0.86) {
+      completeSlideToConfirm(drag.track);
+    } else {
+      springBack(drag.track, drag.x, drag.maxX);
+    }
+  };
+  document.addEventListener("pointerup", endSlide, { passive: true });
+  document.addEventListener("pointercancel", endSlide, { passive: true });
+  document.addEventListener("keydown", (event) => {
+    const track = event.target?.closest?.("[data-slide-confirm='1']");
+    if (!track || !["Enter", " ", "ArrowRight"].includes(event.key)) return;
+    event.preventDefault?.();
+    completeSlideToConfirm(track);
+  });
+}
+
+let activeMoocTearDrag = null;
+let suppressMoocTearClickUntil = 0;
+
+function executeMoocTicketTearOff(button, tid, phase) {
+  if (!button || button.dataset?.completing === "1") return false;
+  const scope = String(state.mooc.memberId || "default").replace(/[^\w-]/g, "") || "default";
+  const willMarkDone = !moocHasManualDonePhase(readMoocManualDoneSet(scope), tid, phase);
+  if (!willMarkDone) {
+    setMoocTaskManualDone(tid, false, phase);
+    return false;
+  }
+  const task = (state.mooc.tasks || []).find((item) => Number(item.tid) === tid);
+  if (interfaceMotionEnabled()) spawnParticleBurst(button, { count: 16 });
+  const doneLabel = phase === "peer-review" ? "已撕票完成互评" : "已撕票标为提交";
+  showUndoToast(`${doneLabel}「${task?.title || "慕课任务"}」`, () => setMoocTaskManualDone(tid, false, phase), 5000);
+  if (!interfaceMotionEnabled()) return setMoocTaskManualDone(tid, true, phase);
+  if (button.dataset) button.dataset.completing = "1";
+  const card = button.closest?.(".mooc-task-card");
+  card?.classList?.add("is-completing", "is-tearing");
+  const titleEl = button.querySelector?.(".mooc-stub-title");
+  if (titleEl) titleEl.textContent = "已撕票";
+  const hintEl = button.querySelector?.(".mooc-stub-hint");
+  if (hintEl) hintEl.textContent = phase === "peer-review" ? "互评完成" : "已完成";
+  window.setTimeout(() => {
+    setMoocTaskManualDone(tid, true, phase);
+  }, 320);
+  return true;
+}
+
+function bindMoocTearStubs() {
+  if (typeof document.addEventListener !== "function") return;
+  document.addEventListener("pointerdown", (event) => {
+    if (event.isPrimary === false || (event.button != null && event.button !== 0)) return;
+    const stub = event.target?.closest?.("[data-tear-stub='1']");
+    if (!stub || stub.dataset?.completing === "1") return;
+    const card = stub.closest?.(".mooc-ticket-card");
+    if (!card) return;
+    const holes = Array.from(card.querySelectorAll?.(".mooc-perf-hole") || []);
+    activeMoocTearDrag = {
+      stub,
+      card,
+      holes,
+      pointerId: event.pointerId,
+      startX: event.clientX,
+      startY: event.clientY,
+      dragging: false,
+      progress: 0
+    };
+  }, { passive: true });
+
+  document.addEventListener("pointermove", (event) => {
+    const drag = activeMoocTearDrag;
+    if (!drag || event.pointerId !== drag.pointerId) return;
+    const dx = event.clientX - drag.startX;
+    const dy = event.clientY - drag.startY;
+    if (!drag.dragging) {
+      if (Math.abs(dy) > 12 && Math.abs(dy) > Math.abs(dx)) {
+        activeMoocTearDrag = null;
+        return;
+      }
+      if (dx < 8 || dx <= Math.abs(dy) * 1.15) return;
+      drag.dragging = true;
+      drag.card.classList?.add("is-tearing-drag");
+      try { drag.stub.setPointerCapture?.(event.pointerId); } catch { /* ignore */ }
+    }
+    event.preventDefault?.();
+    const progress = Math.max(0, Math.min(1, dx / 72));
+    drag.progress = progress;
+    drag.card.style?.setProperty?.("--tear-progress", progress.toFixed(3));
+    if (drag.stub.style) {
+      drag.stub.style.transform = `translate3d(${(dx * 0.62).toFixed(1)}px, ${(dy * 0.16).toFixed(1)}px, 0) rotate(${(progress * 11).toFixed(2)}deg)`;
+    }
+    const len = drag.holes.length;
+    for (let i = 0; i < len; i += 1) {
+      drag.holes[i].classList?.toggle?.("is-ripped", (i + 0.5) / Math.max(1, len) <= progress);
+    }
+  }, { passive: false });
+
+  const endTear = (event) => {
+    const drag = activeMoocTearDrag;
+    if (!drag || event.pointerId !== drag.pointerId) return;
+    activeMoocTearDrag = null;
+    if (!drag.dragging) return;
+    try { if (drag.stub.hasPointerCapture?.(drag.pointerId)) drag.stub.releasePointerCapture(drag.pointerId); } catch { /* ignore */ }
+    if (event.type === "pointerup" && drag.progress >= 0.62) {
+      suppressMoocTearClickUntil = Date.now() + 450;
+      drag.card.classList?.remove("is-tearing-drag");
+      const tid = Number(drag.stub.dataset?.moocTid || 0);
+      const phase = resolveMoocTaskPhase(tid, String(drag.stub.dataset?.moocPhase || ""));
+      executeMoocTicketTearOff(drag.stub, tid, phase);
+      return;
+    }
+    drag.card.classList?.remove("is-tearing-drag");
+    drag.card.style?.removeProperty?.("--tear-progress");
+    if (drag.stub.style) drag.stub.style.transform = "";
+    drag.holes.forEach((hole) => hole.classList?.remove?.("is-ripped"));
+  };
+  document.addEventListener("pointerup", endTear, { passive: true });
+  document.addEventListener("pointercancel", endTear, { passive: true });
+}
+
+function handleMoocManualDoneAction(button, event) {
+  if (Date.now() < suppressMoocTearClickUntil && event?.isTrusted !== false) return false;
+  const tid = Number(button?.dataset?.moocTid || 0);
+  if (!tid) return false;
+  const phaseAttr = String(button?.dataset?.moocPhase || "");
+  const phase = resolveMoocTaskPhase(tid, phaseAttr);
+  if (!button?.getBoundingClientRect || !document.body?.appendChild || typeof globalThis.requestAnimationFrame !== "function"
+      || event?.isTrusted === false) {
+    return toggleMoocTaskManualDone(tid, phase);
+  }
+  return executeMoocTicketTearOff(button, tid, phase);
+}
+
+const activeDetailsAnimations = new WeakMap();
+
+function syncDetailsOpenState(details, open) {
+  if (!details) return;
+  if (details.matches?.(".ended-exams") && !state.filters.exams.trim()) state.examHistoryOpen = open;
+  if (details.matches?.(".mooc-done-group") && !String(state.mooc.search || "").trim()) state.mooc.doneOpen = open;
+  if (details.matches?.(".mooc-overdue-group") && !String(state.mooc.search || "").trim()) state.mooc.overdueOpen = open;
+  if (details.matches?.(".personal-search")) state.personalUi.searchOpen = open;
+  const group = details.dataset?.settingsGroup;
+  if (group && Object.prototype.hasOwnProperty.call(state.settingsUi, group)) state.settingsUi[group] = open;
+  if (details.dataset?.curriculumKey) {
+    state.curriculum.expanded = { ...(state.curriculum.expanded || {}), [details.dataset.curriculumKey]: open };
+    syncCurriculumTreeBulkAction();
+  }
+}
+
+function readComputedPx(computed, prop) {
+  const value = Number.parseFloat(computed?.[prop]);
+  return Number.isFinite(value) ? value : 0;
+}
+
+function animateSmoothDetailsToggle(details, event) {
+  if (!details || details.matches?.(".schedule-tools")) return false;
+  if (!interfaceMotionEnabled() || typeof details.animate !== "function" || typeof document.createElement !== "function") return false;
+  const summary = details.querySelector?.(":scope > summary") || details.querySelector?.("summary");
+  if (!summary) return false;
+  event?.preventDefault?.();
+  let body = details.querySelector?.(":scope > .kokonut-details-body, :scope > .details-body, :scope > .settings-group-body");
+  if (!body) {
+    const children = Array.from(details.children || []).filter((child) => child !== summary);
+    if (!children.length) return false;
+    if (children.length === 1 && children[0].tagName === "DIV") {
+      body = children[0];
+      body.classList.add("kokonut-details-body");
+    } else {
+      body = document.createElement("div");
+      body.className = "kokonut-details-body";
+      children.forEach((child) => body.appendChild(child));
+      details.appendChild(body);
+    }
+  }
+  if (!body?.animate) return false;
+  const prev = activeDetailsAnimations.get(details);
+  const wasOpen = Boolean(details.open);
+  let startHeight = 0;
+  let startPadTop = 0;
+  let startPadBottom = 0;
+  let startMarTop = 0;
+  let startMarBottom = 0;
+  let startOpacity = 0;
+  if (wasOpen) {
+    const startCs = globalThis.getComputedStyle?.(body);
+    startHeight = body.getBoundingClientRect?.().height || body.scrollHeight || 0;
+    startPadTop = readComputedPx(startCs, "paddingTop");
+    startPadBottom = readComputedPx(startCs, "paddingBottom");
+    startMarTop = readComputedPx(startCs, "marginTop");
+    startMarBottom = readComputedPx(startCs, "marginBottom");
+    const parsedOpacity = Number(startCs?.opacity ?? "1");
+    startOpacity = Number.isFinite(parsedOpacity) ? parsedOpacity : 1;
+  }
+  if (prev) {
+    prev.animation.cancel();
+    activeDetailsAnimations.delete(details);
+  }
+  const opening = prev ? !prev.opening : !wasOpen;
+  syncDetailsOpenState(details, opening);
+  details.classList?.toggle?.("is-closing", !opening);
+  details.open = true;
+  let targetHeight = 0;
+  let targetPadTop = 0;
+  let targetPadBottom = 0;
+  let targetMarTop = 0;
+  let targetMarBottom = 0;
+  if (opening) {
+    const openCs = globalThis.getComputedStyle?.(body);
+    targetHeight = body.getBoundingClientRect?.().height || body.scrollHeight || 0;
+    targetPadTop = readComputedPx(openCs, "paddingTop");
+    targetPadBottom = readComputedPx(openCs, "paddingBottom");
+    targetMarTop = readComputedPx(openCs, "marginTop");
+    targetMarBottom = readComputedPx(openCs, "marginBottom");
+  }
+  body.classList.add("is-animating");
+  body.style.overflow = "hidden";
+  const anim = body.animate([
+    {
+      height: `${startHeight}px`,
+      paddingTop: `${startPadTop}px`,
+      paddingBottom: `${startPadBottom}px`,
+      marginTop: `${startMarTop}px`,
+      marginBottom: `${startMarBottom}px`,
+      opacity: startOpacity,
+      transform: opening && startHeight === 0 ? "translateY(-4px)" : "translateY(0)"
+    },
+    {
+      height: `${targetHeight}px`,
+      paddingTop: `${targetPadTop}px`,
+      paddingBottom: `${targetPadBottom}px`,
+      marginTop: `${targetMarTop}px`,
+      marginBottom: `${targetMarBottom}px`,
+      opacity: opening ? 1 : 0,
+      transform: opening ? "translateY(0)" : "translateY(-4px)"
+    }
+  ], { duration: 260, easing: "cubic-bezier(0.23, 1, 0.32, 1)", fill: "both" });
+  const record = { animation: anim, opening };
+  activeDetailsAnimations.set(details, record);
+  anim.finished.then(() => {
+    if (activeDetailsAnimations.get(details) !== record) return;
+    activeDetailsAnimations.delete(details);
+    details.open = opening;
+    details.classList?.remove?.("is-closing");
+    anim.cancel();
+    body.classList.remove("is-animating");
+    body.style.overflow = "";
+    body.style.height = "";
+  }, () => {});
+  return true;
+}
+
+function closeDetailModal(backdrop = null) {
+  const target = backdrop || document.querySelector?.(".modal-backdrop");
+  if (target?.dataset?.confirmModal) {
+    cancelConfirmDialog();
+    return;
+  }
+  if (target?.dataset?.scoreReminderScope) return acknowledgeCurrentScoreReminder();
+  if (target?.dataset?.examReminderScope) return acknowledgeCurrentExamReminder();
+  if (target?.dataset?.moocReminderScope) return acknowledgeCurrentMoocReminder();
+  clearActiveModalState();
+  render();
+}
+
+let activeSmoothDrawerDrag = null;
+
+function bindSmoothDrawer() {
+  if (typeof document.addEventListener !== "function") return;
+  document.addEventListener("pointerdown", (event) => {
+    if (event.isPrimary === false || (event.button != null && event.button !== 0)) return;
+    if (!globalThis.matchMedia?.("(max-width: 899px)")?.matches) return;
+    const sheet = event.target?.closest?.(".detail-modal");
+    const backdrop = sheet?.closest?.(".modal-backdrop");
+    if (!sheet || !backdrop || backdrop.classList?.contains?.("is-modal-exiting")) return;
+    if (event.target?.closest?.("button, a, input, select, textarea, summary, label, .slide-to-confirm, .mooc-ticket-stub")) return;
+    const fromHeader = Boolean(event.target?.closest?.(".sheet-handle, .detail-modal-head, .modal-header"));
+    if (!fromHeader && (sheet.scrollTop || 0) > 0) return;
+    activeSmoothDrawerDrag = {
+      sheet,
+      backdrop,
+      pointerId: event.pointerId,
+      startX: event.clientX,
+      startY: event.clientY,
+      lastY: event.clientY,
+      lastTime: event.timeStamp || Date.now(),
+      vy: 0,
+      dy: 0,
+      fromHeader,
+      dragging: false
+    };
+  }, { passive: true });
+  document.addEventListener("pointermove", (event) => {
+    const drag = activeSmoothDrawerDrag;
+    if (!drag || event.pointerId !== drag.pointerId) return;
+    const dx = event.clientX - drag.startX;
+    const dy = event.clientY - drag.startY;
+    if (!drag.dragging) {
+      if (Math.abs(dx) > 14 && Math.abs(dx) > Math.abs(dy) * 1.3) { activeSmoothDrawerDrag = null; return; }
+      if (!drag.fromHeader && dy < -6) { activeSmoothDrawerDrag = null; return; }
+      if (!drag.fromHeader && (drag.sheet.scrollTop || 0) > 0) { activeSmoothDrawerDrag = null; return; }
+      if (Math.abs(dy) < 6) return;
+      drag.dragging = true;
+      finishLiquidPress(true);
+      drag.sheet.classList?.add("is-drawer-dragging");
+      drag.backdrop.classList?.add("is-drawer-dragging");
+      try { drag.sheet.setPointerCapture?.(event.pointerId); } catch { /* ignore */ }
+    }
+    event.preventDefault?.();
+    const now = event.timeStamp || Date.now();
+    const dt = Math.max(3, now - drag.lastTime);
+    drag.vy = (event.clientY - drag.lastY) / dt;
+    drag.lastY = event.clientY;
+    drag.lastTime = now;
+    const visualY = dy < 0 ? dy * 0.28 : dy;
+    drag.dy = visualY;
+    drag.sheet.style?.setProperty?.("--drawer-drag-y", `${visualY.toFixed(1)}px`);
+    if (drag.sheet.style) drag.sheet.style.transform = `translate3d(0, ${visualY.toFixed(1)}px, 0)`;
+    const ratio = Math.max(0, Math.min(1, 1 - Math.max(0, visualY) / Math.max(240, drag.sheet.offsetHeight || 360)));
+    drag.backdrop.style?.setProperty?.("--drawer-backdrop-opacity", ratio.toFixed(3));
+  }, { passive: false });
+  const endDrawerDrag = (event) => {
+    const drag = activeSmoothDrawerDrag;
+    if (!drag || event.pointerId !== drag.pointerId) return;
+    activeSmoothDrawerDrag = null;
+    if (!drag.dragging) return;
+    drag.sheet.classList?.remove("is-drawer-dragging");
+    drag.backdrop.classList?.remove("is-drawer-dragging");
+    try { if (drag.sheet.hasPointerCapture?.(drag.pointerId)) drag.sheet.releasePointerCapture(drag.pointerId); } catch { /* ignore */ }
+    const projected = drag.vy * 160 + drag.dy;
+    if (event.type === "pointerup" && projected > 110) {
+      closeDetailModal(drag.backdrop);
+      return;
+    }
+    const startY = drag.dy;
+    drag.sheet.style?.removeProperty?.("--drawer-drag-y");
+    if (drag.sheet.style) drag.sheet.style.transform = "";
+    drag.backdrop.style?.removeProperty?.("--drawer-backdrop-opacity");
+    if (interfaceMotionEnabled() && drag.sheet.animate && Math.abs(startY) > 1) {
+      drag.sheet.animate(
+        [{ transform: `translate3d(0, ${startY.toFixed(1)}px, 0)` }, { transform: "translate3d(0, 0, 0)" }],
+        { duration: 280, easing: "cubic-bezier(0.23, 1, 0.32, 1)" }
+      );
+    }
+  };
+  document.addEventListener("pointerup", endDrawerDrag, { passive: true });
+  document.addEventListener("pointercancel", endDrawerDrag, { passive: true });
+}
+
+let lastSidebarPillGeom = null;
+
+function syncDesktopSidebarNavbar(animateFromPrevious = true) {
+  if (IS_ANDROID_APP || globalThis.matchMedia?.("(max-width: 899px)")?.matches) return;
+  const nav = document.querySelector?.(".desktop-sidebar .sidebar-nav");
+  if (!nav?.style?.setProperty) return;
+  const active = nav.querySelector?.(".nav-item.is-active");
+  if (!active || !active.offsetHeight) {
+    delete nav.dataset.pillReady;
+    lastSidebarPillGeom = null;
+    return;
+  }
+  const top = Number(active.offsetTop) || 0;
+  const height = Number(active.offsetHeight) || 40;
+  nav.dataset.pillReady = "1";
+  if (animateFromPrevious && lastSidebarPillGeom && lastSidebarPillGeom.top !== top
+      && interfaceMotionEnabled() && typeof requestAnimationFrame === "function") {
+    nav.style.setProperty("--active-pill-y", `${lastSidebarPillGeom.top}px`);
+    nav.style.setProperty("--active-pill-h", `${lastSidebarPillGeom.height}px`);
+    requestAnimationFrame(() => {
+      if (!nav.isConnected) return;
+      nav.style.setProperty("--active-pill-y", `${top}px`);
+      nav.style.setProperty("--active-pill-h", `${height}px`);
+    });
+  } else {
+    nav.style.setProperty("--active-pill-y", `${top}px`);
+    nav.style.setProperty("--active-pill-h", `${height}px`);
+  }
+  lastSidebarPillGeom = { top, height };
+}
+
+function bindDesktopSidebarHover() {
+  const nav = document.querySelector?.(".desktop-sidebar .sidebar-nav");
+  if (!nav?.addEventListener) return;
+  nav.addEventListener("pointermove", (event) => {
+    const item = event.target?.closest?.(".nav-item");
+    if (!item || !nav.contains(item)) return;
+    nav.classList.add("has-hover-plate");
+    nav.style.setProperty("--hover-plate-y", `${Number(item.offsetTop) || 0}px`);
+    nav.style.setProperty("--hover-plate-h", `${Number(item.offsetHeight) || 40}px`);
+  }, { passive: true });
+  nav.addEventListener("pointerleave", () => {
+    nav.classList.remove("has-hover-plate");
+  }, { passive: true });
+}
+
+function syncBellButtonBadge() {
+  const bell = document.getElementById("bellButton");
+  if (!bell) return;
+  const count = collectUrgentNotifications().length;
+  bell.classList?.toggle?.("has-unread", count > 0);
+  if (bell.dataset) bell.dataset.unread = String(count);
+  const dot = bell.querySelector?.(".bell-badge-dot");
+  if (dot) {
+    dot.hidden = count <= 0;
+    if (dot.dataset) dot.dataset.count = String(count);
+    dot.textContent = count > 0 ? (count > 9 ? "9+" : String(count)) : "";
+  }
+  bell.setAttribute?.("aria-label", count > 0 ? `通知提醒（${count} 项待关注）` : "通知提醒");
+}
+
+let activeBellPendulumFrame = 0;
+
+function triggerBellPendulum(button = document.getElementById("bellButton")) {
+  if (!button || !interfaceMotionEnabled() || typeof globalThis.requestAnimationFrame !== "function") return;
+  const svg = button.querySelector?.(".bell-icon-svg") || button.querySelector?.("svg");
+  if (!svg?.style) return;
+  if (activeBellPendulumFrame) globalThis.cancelAnimationFrame?.(activeBellPendulumFrame);
+  let theta1 = 0;
+  let omega1 = 9.5;
+  let theta2 = 0;
+  let omega2 = -5.2;
+  let last = performance?.now?.() ?? Date.now();
+  const step = (now) => {
+    const t = now || Date.now();
+    const dt = Math.min(0.032, Math.max(0.001, (t - last) / 1000));
+    last = t;
+    // Two substeps guarantee identical oscillation curve across 60Hz-240Hz displays.
+    const subDt = dt / 2;
+    for (let s = 0; s < 2; s += 1) {
+      const a1 = -48 * theta1 - 5.2 * omega1 + 14 * (theta2 - theta1);
+      const a2 = -62 * (theta2 - theta1) - 6.0 * omega2 - a1 * 0.4;
+      omega1 += a1 * subDt;
+      theta1 += omega1 * subDt;
+      omega2 += a2 * subDt;
+      theta2 += omega2 * subDt;
+    }
+    const deg1 = Math.max(-22, Math.min(22, theta1 * 18));
+    const shiftX = Math.max(-2.4, Math.min(2.4, theta2 * 1.8));
+    svg.style.transformOrigin = "50% 15%";
+    svg.style.transform = `rotate(${deg1.toFixed(2)}deg) translateX(${shiftX.toFixed(2)}px)`;
+    if ((Math.abs(theta1) > 0.008 || Math.abs(omega1) > 0.06 || Math.abs(theta2) > 0.01) && button.isConnected !== false) {
+      activeBellPendulumFrame = globalThis.requestAnimationFrame(step);
+    } else {
+      activeBellPendulumFrame = 0;
+      svg.style.transform = "";
+      svg.style.transformOrigin = "";
+    }
+  };
+  activeBellPendulumFrame = globalThis.requestAnimationFrame(step);
+}
+
+function bindBellButton() {
+  const bell = document.getElementById("bellButton");
+  if (!bell?.addEventListener) return;
+  bell.addEventListener("click", () => {
+    triggerBellPendulum(bell);
+    state.notificationModalOpen = !state.notificationModalOpen;
+    render();
+  });
+}
+
+const rollingLastValues = new Map();
+
+function animateRollingNumbers(root = elements.content) {
+  if (!root?.querySelectorAll || !interfaceMotionEnabled() || typeof globalThis.requestAnimationFrame !== "function") return;
+  const nodes = root.querySelectorAll(".rolling-number");
+  if (!nodes?.length) return;
+  const targets = [];
+  for (let i = 0; i < nodes.length; i += 1) {
+    const node = nodes[i];
+    const targetVal = node.dataset?.value || "";
+    const key = `${state.view}:${i}`;
+    const prevVal = rollingLastValues.get(key);
+    rollingLastValues.set(key, targetVal);
+    if (prevVal === targetVal) continue;
+    const strips = node.querySelectorAll?.(".rolling-digit-strip");
+    if (!strips?.length) continue;
+    for (let j = 0; j < strips.length; j += 1) {
+      const strip = strips[j];
+      const targetDigit = strip.parentElement?.dataset?.digit || "0";
+      strip.style?.setProperty?.("--digit-index", "0");
+      targets.push({ strip, targetDigit });
+    }
+  }
+  if (targets.length) {
+    globalThis.requestAnimationFrame(() => {
+      for (let i = 0; i < targets.length; i += 1) {
+        const { strip, targetDigit } = targets[i];
+        if (strip.isConnected !== false) strip.style?.setProperty?.("--digit-index", targetDigit);
+      }
+    });
+  }
+}
+
+function animateActivityRings(root = elements.content) {
+  if (!root?.querySelectorAll || !interfaceMotionEnabled() || typeof globalThis.requestAnimationFrame !== "function") return;
+  const rings = root.querySelectorAll(".activity-ring-progress[data-target-offset]");
+  if (!rings?.length) return;
+  globalThis.requestAnimationFrame(() => {
+    for (let i = 0; i < rings.length; i += 1) {
+      const ring = rings[i];
+      if (ring.isConnected !== false && ring.dataset?.targetOffset) {
+        ring.setAttribute?.("stroke-dashoffset", ring.dataset.targetOffset);
+      }
+    }
+  });
+}
+
+function bindActivityRingHover() {
+  if (!elements.content?.addEventListener) return;
+  const highlight = (ringName) => {
+    const card = elements.content.querySelector?.(".curriculum-activity-card");
+    if (!card) return;
+    card.querySelectorAll?.(".activity-ring-progress").forEach((el) => {
+      el.classList.toggle("is-highlighted", Boolean(ringName && el.dataset?.ring === ringName));
+      el.classList.toggle("is-dimmed", Boolean(ringName && el.dataset?.ring !== ringName));
+    });
+    card.querySelectorAll?.(".activity-ring-legend-item").forEach((el) => {
+      el.classList.toggle("is-highlighted", Boolean(ringName && el.dataset?.ring === ringName));
+    });
+  };
+  elements.content.addEventListener("pointerover", (event) => {
+    const target = event.target?.closest?.(".activity-ring-legend-item[data-ring], .activity-ring-progress[data-ring]");
+    if (target) highlight(target.dataset.ring);
+  });
+  elements.content.addEventListener("pointerout", (event) => {
+    const card = event.target?.closest?.(".curriculum-activity-card");
+    if (card && !card.contains?.(event.relatedTarget)) highlight("");
+  });
+}
+
+function bindScheduleUptimeWave() {
+  if (!elements.content?.addEventListener) return;
+  elements.content.addEventListener("pointermove", (event) => {
+    const wave = event.target?.closest?.(".schedule-uptime-wave");
+    if (!wave) return;
+    const bars = wave.querySelectorAll?.(".uptime-bar");
+    const tooltip = wave.querySelector?.(".uptime-wave-tooltip");
+    const waveRect = wave.getBoundingClientRect?.();
+    if (!bars?.length || !waveRect) return;
+    const pointerX = event.clientX;
+    let closestBar = null;
+    let minDist = Infinity;
+    for (let i = 0; i < bars.length; i += 1) {
+      const bar = bars[i];
+      const r = bar.getBoundingClientRect();
+      const center = r.left + r.width / 2;
+      const dist = Math.abs(pointerX - center);
+      if (dist < minDist) {
+        minDist = dist;
+        closestBar = { bar, center };
+      }
+      const sigma = Math.max(24, r.width * 2.1);
+      const scale = interfaceMotionEnabled() ? 1 + 0.45 * Math.exp(-(dist * dist) / (2 * sigma * sigma)) : 1;
+      bar.style.setProperty("--wave-scale", scale.toFixed(3));
+    }
+    if (tooltip && closestBar) {
+      tooltip.hidden = false;
+      tooltip.textContent = `第${closestBar.bar.dataset.week}周 · ${closestBar.bar.dataset.weekCount || 0} 门次`;
+      const relX = Math.max(36, Math.min(waveRect.width - 36, closestBar.center - waveRect.left));
+      tooltip.style.setProperty("--tooltip-x", `${relX.toFixed(1)}px`);
+    }
+  });
+  elements.content.addEventListener("pointerleave", (event) => {
+    const wave = event.target?.closest?.(".schedule-uptime-wave");
+    if (!wave || wave.contains?.(event.relatedTarget)) return;
+    wave.querySelectorAll?.(".uptime-bar").forEach((bar) => bar.style.setProperty("--wave-scale", "1"));
+    const tooltip = wave.querySelector?.(".uptime-wave-tooltip");
+    if (tooltip) tooltip.hidden = true;
+  }, true);
+}
+
+function startOverviewLiveProgressTicker() {
+  if (typeof globalThis.setInterval !== "function" || typeof document?.addEventListener !== "function") return;
+  const timer = globalThis.setInterval(() => {
+    if (document.hidden || state.view !== "overview") return;
+    const bars = elements.content?.querySelectorAll?.(".overview-live-progress[data-start-min]");
+    if (!bars?.length) return;
+    const now = new Date();
+    const nowMins = now.getHours() * 60 + now.getMinutes() + now.getSeconds() / 60;
+    for (let i = 0; i < bars.length; i += 1) {
+      const bar = bars[i];
+      const start = Number(bar.dataset.startMin);
+      const end = Number(bar.dataset.endMin);
+      if (Number.isFinite(start) && Number.isFinite(end) && end > start) {
+        const ratio = Math.max(0, Math.min(1, (nowMins - start) / (end - start)));
+        bar.style.setProperty("--live-progress", ratio.toFixed(4));
+      }
+    }
+  }, 30000);
+  timer?.unref?.();
+}
+
+/* ActionSearchBar (Ctrl+K / Cmd+K Command Palette) */
+let cmdkState = { open: false, query: "", activeIndex: 0, items: [], returnFocus: null };
+
+function fuzzySearchScore(text, query) {
+  const hay = String(text || "").toLowerCase();
+  const q = String(query || "").trim().toLowerCase();
+  if (!q) return 1;
+  const idx = hay.indexOf(q);
+  if (idx >= 0) return 100 - Math.min(60, idx);
+  let qi = 0;
+  let score = 0;
+  for (let i = 0; i < hay.length && qi < q.length; i += 1) {
+    if (hay[i] === q[qi]) {
+      score += 2;
+      qi += 1;
+    }
+  }
+  return qi === q.length ? score : 0;
+}
+
+function buildCommandPaletteItems(query = "") {
+  const groups = [];
+  const actions = [
+    { id: "act-refresh", section: "快捷操作", title: "刷新教务数据", hint: "R", run: () => { refreshTriggeredByUser = true; refresh(); } },
+    { id: "act-theme", section: "快捷操作", title: `切换外观（当前：${effectiveThemeMode() === "dark" ? "深色" : "浅色"}）`, hint: "Theme", run: () => toggleThemeSwitch() },
+    { id: "act-add-local", section: "快捷操作", title: "添加自定义课表 / 日程", hint: "+", run: () => { state.view = "personal"; contentActionHandlers["open-local-editor"](); } },
+    { id: "act-webvpn", section: "快捷操作", title: "WebVPN 地址生成器", hint: "VPN", run: () => { state.view = "settings"; contentActionHandlers["open-webvpn-tool"](); } },
+    { id: "act-mooc", section: "快捷操作", title: "查看慕课测验与作业", hint: "MOOC", run: () => selectDashboardView("mooc") },
+    { id: "act-portal", section: "快捷操作", title: "打开原教务系统", hint: "↗", run: () => openPortal() }
+  ];
+  const views = [
+    ["overview", "总览 / 首页", "1"],
+    ["personal", "个人课表", "2"],
+    ["exams", "考试安排", "3"],
+    ["mooc", "慕课作业", "4"],
+    ["scores", "成绩查询", "5"],
+    ["all", "全校课表", "6"],
+    ...(!IS_ANDROID_APP ? [["curriculum", "培养计划", "7"], ["course-outline", "课程大纲", "8"]] : []),
+    ["settings", "设置与更多", "9"]
+  ].map(([view, title, hint]) => ({
+    id: `view-${view}`,
+    section: "页面导航",
+    title,
+    hint,
+    run: () => selectDashboardView(view)
+  }));
+  const seenCourses = new Set();
+  const courses = [];
+  const personalRows = mergedPersonalScheduleRows(state.data?.courses || []);
+  for (let i = 0; i < personalRows.length; i += 1) {
+    const c = personalRows[i];
+    const key = `${c.name}|${c.code}`;
+    if (!c.name || seenCourses.has(key)) continue;
+    seenCourses.add(key);
+    courses.push({
+      id: `course-${i}`,
+      section: "课程",
+      title: c.name,
+      subtitle: [c.teacher, courseLocationText(c)].filter(Boolean).join(" · "),
+      hint: "详情",
+      run: () => {
+        state.view = "personal";
+        state.selectedCourse = c;
+        state.selectedCourseScope = "personal";
+        render();
+      }
+    });
+  }
+  const exams = (state.data?.exams || []).slice(0, 30).map((e, i) => ({
+    id: `exam-${i}`,
+    section: "考试",
+    title: e.name || "考试",
+    subtitle: [e.date, e.place, e.countdown].filter(Boolean).join(" · "),
+    hint: e.status || "考试",
+    run: () => {
+      state.filters.exams = "";
+      selectDashboardView("exams");
+    }
+  }));
+  const scores = (state.data?.scores || []).slice(0, 50).map((s, i) => ({
+    id: `score-${i}`,
+    section: "成绩",
+    title: s.name || "课程成绩",
+    subtitle: [s.score ? `成绩 ${s.score}` : "", s.gpa ? `绩点 ${s.gpa}` : "", s.term].filter(Boolean).join(" · "),
+    hint: s.score || "成绩",
+    run: () => {
+      state.filters.scores = s.name || "";
+      selectDashboardView("scores");
+    }
+  }));
+  const moocs = (state.mooc?.tasks || []).slice(0, 40).map((t, i) => ({
+    id: `mooc-${i}`,
+    section: "慕课",
+    title: t.title || "慕课任务",
+    subtitle: [t.courseName, t.countdownText || t.statusLabel].filter(Boolean).join(" · "),
+    hint: t.statusLabel || "慕课",
+    run: () => {
+      state.mooc.filter = "all";
+      state.mooc.search = t.title || "";
+      selectDashboardView("mooc");
+    }
+  }));
+
+  const pool = [...actions, ...views, ...courses, ...exams, ...scores, ...moocs];
+  const q = String(query || "").trim();
+  const scored = [];
+  for (let i = 0; i < pool.length; i += 1) {
+    const item = pool[i];
+    const s = q ? fuzzySearchScore(`${item.title} ${item.subtitle || ""} ${item.section}`, q) : 1;
+    if (s > 0) scored.push({ item, score: s });
+  }
+  if (q) scored.sort((a, b) => b.score - a.score);
+  return (q ? scored.slice(0, 24) : scored.slice(0, 16)).map((entry) => entry.item);
+}
+
+function isCommandPaletteOpen() {
+  return Boolean(cmdkState.open);
+}
+
+function syncCmdkActivePlate() {
+  const list = document.getElementById("cmdkOverlay")?.querySelector?.(".cmdk-list");
+  if (!list) return;
+  const active = list.querySelector?.(".cmdk-item.is-active");
+  if (!active || !active.offsetHeight) {
+    delete list.dataset.plateReady;
+    return;
+  }
+  list.dataset.plateReady = "1";
+  list.style.setProperty("--cmdk-plate-y", `${Number(active.offsetTop) || 0}px`);
+  list.style.setProperty("--cmdk-plate-h", `${Number(active.offsetHeight) || 40}px`);
+}
+
+function renderCommandPaletteList() {
+  cmdkState.items = buildCommandPaletteItems(cmdkState.query);
+  if (cmdkState.activeIndex >= cmdkState.items.length) cmdkState.activeIndex = Math.max(0, cmdkState.items.length - 1);
+  const list = document.getElementById("cmdkOverlay")?.querySelector?.(".cmdk-list");
+  if (!list) return;
+  let lastSection = "";
+  const html = ['<span class="cmdk-active-plate" aria-hidden="true"></span>'];
+  if (!cmdkState.items.length) {
+    html.push('<div class="cmdk-section-label">没有匹配的页面、课程或操作</div>');
+  } else {
+    for (let i = 0; i < cmdkState.items.length; i += 1) {
+      const item = cmdkState.items[i];
+      if (item.section !== lastSection) {
+        lastSection = item.section;
+        html.push(`<div class="cmdk-section-label">${escapeHtml(item.section)}</div>`);
+      }
+      const sub = item.subtitle ? ` <span class="muted">· ${escapeHtml(item.subtitle)}</span>` : "";
+      html.push(`<button type="button" class="cmdk-item${i === cmdkState.activeIndex ? " is-active" : ""}" data-cmdk-index="${i}"><span><strong>${escapeHtml(item.title)}</strong>${sub}</span><kbd>${escapeHtml(item.hint || "↵")}</kbd></button>`);
+    }
+  }
+  list.innerHTML = html.join("");
+  syncCmdkActivePlate();
+}
+
+function executeCommandPaletteItem(index = cmdkState.activeIndex) {
+  const item = cmdkState.items[index];
+  if (!item) return;
+  closeCommandPalette();
+  item.run?.();
+}
+
+function openCommandPalette() {
+  if (!document.body?.appendChild || typeof document.createElement !== "function") return;
+  if (cmdkState.open) {
+    document.getElementById("cmdkInput")?.focus?.();
+    return;
+  }
+  cmdkState.open = true;
+  cmdkState.query = "";
+  cmdkState.activeIndex = 0;
+  cmdkState.returnFocus = document.activeElement || document.getElementById("commandSearchButton");
+  let overlay = document.getElementById("cmdkOverlay");
+  if (!overlay) {
+    overlay = document.createElement("div");
+    overlay.id = "cmdkOverlay";
+    overlay.className = "cmdk-backdrop";
+    overlay.innerHTML = `<div class="cmdk-dialog" role="dialog" aria-modal="true" aria-label="快捷命令搜索"><div class="cmdk-input-row">${SEARCH_ICON_SVG.replace("search-input-icon", "nav-icon")}<input id="cmdkInput" class="cmdk-input" type="search" autocomplete="off" placeholder="搜索页面、课程、考试、成绩、慕课或快捷操作…" /><kbd>ESC</kbd></div><div class="cmdk-list" role="listbox"></div></div>`;
+    if (!overlay.querySelector?.("#cmdkInput")) {
+      const dialogEl = document.createElement("div");
+      dialogEl.className = "cmdk-dialog";
+      const inputEl = document.createElement("input");
+      inputEl.id = "cmdkInput";
+      inputEl.className = "cmdk-input";
+      const listEl = document.createElement("div");
+      listEl.className = "cmdk-list";
+      dialogEl.appendChild?.(inputEl);
+      dialogEl.appendChild?.(listEl);
+      overlay.appendChild?.(dialogEl);
+    }
+    document.body.appendChild(overlay);
+    overlay.addEventListener("click", (event) => {
+      if (event.target === overlay) { closeCommandPalette(); return; }
+      const btn = event.target?.closest?.(".cmdk-item[data-cmdk-index]");
+      if (btn) executeCommandPaletteItem(Number(btn.dataset.cmdkIndex));
+    });
+    overlay.addEventListener("pointermove", (event) => {
+      const btn = event.target?.closest?.(".cmdk-item[data-cmdk-index]");
+      if (!btn) return;
+      const idx = Number(btn.dataset.cmdkIndex);
+      if (idx !== cmdkState.activeIndex) {
+        cmdkState.activeIndex = idx;
+        overlay.querySelectorAll?.(".cmdk-item").forEach((el, i) => el.classList.toggle("is-active", i === idx));
+        syncCmdkActivePlate();
+      }
+    });
+    const input = overlay.querySelector("#cmdkInput");
+    input?.addEventListener("input", () => {
+      cmdkState.query = input.value || "";
+      cmdkState.activeIndex = 0;
+      renderCommandPaletteList();
+    });
+    input?.addEventListener("keydown", (event) => {
+      if (event.key === "ArrowDown") {
+        event.preventDefault();
+        if (cmdkState.items.length) {
+          cmdkState.activeIndex = (cmdkState.activeIndex + 1) % cmdkState.items.length;
+          overlay.querySelectorAll?.(".cmdk-item").forEach((el, i) => el.classList.toggle("is-active", i === cmdkState.activeIndex));
+          syncCmdkActivePlate();
+          overlay.querySelector?.(".cmdk-item.is-active")?.scrollIntoView?.({ block: "nearest" });
+        }
+      } else if (event.key === "ArrowUp") {
+        event.preventDefault();
+        if (cmdkState.items.length) {
+          cmdkState.activeIndex = (cmdkState.activeIndex - 1 + cmdkState.items.length) % cmdkState.items.length;
+          overlay.querySelectorAll?.(".cmdk-item").forEach((el, i) => el.classList.toggle("is-active", i === cmdkState.activeIndex));
+          syncCmdkActivePlate();
+          overlay.querySelector?.(".cmdk-item.is-active")?.scrollIntoView?.({ block: "nearest" });
+        }
+      } else if (event.key === "Enter") {
+        event.preventDefault();
+        executeCommandPaletteItem(cmdkState.activeIndex);
+      } else if (event.key === "Escape") {
+        event.preventDefault();
+        closeCommandPalette();
+      }
+    });
+  }
+  overlay.hidden = false;
+  const input = overlay.querySelector("#cmdkInput");
+  if (input) input.value = "";
+  renderCommandPaletteList();
+  input?.focus?.();
+}
+
+function closeCommandPalette() {
+  cmdkState.open = false;
+  const overlay = document.getElementById("cmdkOverlay");
+  if (overlay) overlay.hidden = true;
+  cmdkState.returnFocus?.focus?.();
+  cmdkState.returnFocus = null;
+}
+
+function toggleCommandPalette() {
+  if (cmdkState.open) closeCommandPalette();
+  else openCommandPalette();
+}
+
+function bindCommandPalette() {
+  document.getElementById("commandSearchButton")?.addEventListener?.("click", () => openCommandPalette());
+  document.addEventListener?.("keydown", (event) => {
+    if (event.key === "Escape" && isCustomSelectOpen()) {
+      event.preventDefault?.();
+      closeCustomSelectPicker();
+      return;
+    }
+    if ((event.metaKey || event.ctrlKey) && String(event.key || "").toLowerCase() === "k") {
+      event.preventDefault?.();
+      toggleCommandPalette();
+    } else if (event.key === "Escape" && cmdkState.open) {
+      event.preventDefault?.();
+      closeCommandPalette();
+    }
+  });
+}
+
+/* -------------------------------------------------------------------------
+ * KokonutUI Custom Select Picker (Replaces OS Native <select> Popups)
+ * ---------------------------------------------------------------------- */
+const KSELECT_CHECK_SVG = '<svg viewBox="0 0 16 16" aria-hidden="true"><path d="M3.5 8.5 6.5 11.5 12.5 4.8"/></svg>';
+let customSelectState = null;
+let lastCustomSelectGesture = { select: null, at: 0 };
+
+function isCustomSelectOpen() {
+  return Boolean(customSelectState && !customSelectState.closing && customSelectState.overlay && customSelectState.overlay.isConnected !== false);
+}
+
+function isCustomSelectEligible(select) {
+  if (!select || select.tagName !== "SELECT") return false;
+  if (select.disabled || select.multiple) return false;
+  if (select.classList?.contains?.("sr-only")) return false;
+  if (select.getAttribute?.("aria-hidden") === "true") return false;
+  return true;
+}
+
+function resolveCustomSelectTarget(target) {
+  if (!target) return null;
+  if (target.tagName === "SELECT") {
+    return isCustomSelectEligible(target) ? target : null;
+  }
+  if (target.closest?.("button, a, input, textarea, [role='tab']")) return null;
+  const label = target.closest?.("label");
+  if (!label) return null;
+  const controls = label.querySelectorAll?.("input, textarea, button, select");
+  if (controls && controls.length > 1) return null;
+  const nestedSelect = label.querySelector?.("select")
+    || (label.htmlFor ? document.getElementById?.(label.htmlFor) : null);
+  return isCustomSelectEligible(nestedSelect) ? nestedSelect : null;
+}
+
+function cleanSelectHeadingText(raw) {
+  return String(raw || "").replace(/\s+/g, " ").replace(/[：:]\s*$/, "").trim();
+}
+
+function inferCustomSelectTitle(select) {
+  const fromDataset = cleanSelectHeadingText(select?.dataset?.pickerTitle);
+  if (fromDataset) return fromDataset;
+  if (select?.id === "termSelect") return "选择查询学期";
+  const fromAria = cleanSelectHeadingText(select?.getAttribute?.("aria-label"));
+  if (fromAria) return fromAria;
+  const label = select?.closest?.("label") || (select?.id ? document.querySelector?.(`label[for="${select.id}"]`) : null);
+  if (label) {
+    const span = Array.from(label.children || []).find((child) => (
+      child !== select
+      && child.tagName !== "SELECT"
+      && !child.classList?.contains?.("sr-only")
+      && !child.classList?.contains?.("term-compact-label")
+      && cleanSelectHeadingText(child.textContent)
+    ));
+    if (span) return cleanSelectHeadingText(span.textContent);
+    const directText = Array.from(label.childNodes || [])
+      .filter((node) => node.nodeType === 3)
+      .map((node) => node.textContent || "")
+      .join(" ");
+    const cleanedDirect = cleanSelectHeadingText(directText);
+    if (cleanedDirect) return cleanedDirect;
+  }
+  return "选择选项";
+}
+
+function collectCustomSelectEntries(select) {
+  const entries = [];
+  const pushOption = (opt) => {
+    if (!opt || opt.hidden) return;
+    const rawValue = opt.value !== undefined && opt.value !== null ? String(opt.value) : String(opt.textContent || "");
+    const text = String(opt.textContent || opt.label || rawValue).replace(/\s+/g, " ").trim();
+    entries.push({
+      kind: "option",
+      value: rawValue,
+      label: text || rawValue,
+      disabled: Boolean(opt.disabled),
+      selected: rawValue === String(select.value ?? "") || Boolean(opt.selected && (select.value === undefined || select.value === ""))
+    });
+  };
+  const topChildren = Array.from(select?.children || []);
+  if (topChildren.length) {
+    for (const child of topChildren) {
+      if (child.tagName === "OPTGROUP") {
+        const groupLabel = cleanSelectHeadingText(child.label || child.getAttribute?.("label") || "");
+        const groupOptions = Array.from(child.children || []).filter((c) => c.tagName === "OPTION" && !c.hidden);
+        if (groupOptions.length) {
+          if (groupLabel) entries.push({ kind: "group", label: groupLabel });
+          groupOptions.forEach(pushOption);
+        }
+      } else if (child.tagName === "OPTION") {
+        pushOption(child);
+      }
+    }
+  }
+  if (!entries.length && select?.options) {
+    Array.from(select.options).forEach(pushOption);
+  }
+  const hasExplicitSelected = entries.some((e) => e.kind === "option" && e.selected);
+  if (!hasExplicitSelected && select?.value !== undefined) {
+    const val = String(select.value);
+    const match = entries.find((e) => e.kind === "option" && e.value === val);
+    if (match) match.selected = true;
+  }
+  return entries;
+}
+
+function destroyCustomSelectOverlay() {
+  if (!customSelectState) return;
+  const current = customSelectState;
+  customSelectState = null;
+  if (current.closeTimer) window.clearTimeout?.(current.closeTimer);
+  try { current.select?.removeAttribute?.("aria-expanded"); } catch { /* ignore detached select */ }
+  current.overlay?.remove?.();
+}
+
+function closeCustomSelectPicker({ immediate = false, restoreFocus = false } = {}) {
+  const current = customSelectState;
+  if (!current) return;
+  const anchor = current.select;
+  if (current.closing) {
+    if (immediate) destroyCustomSelectOverlay();
+    return;
+  }
+  current.closing = true;
+  try { anchor?.removeAttribute?.("aria-expanded"); } catch { /* ignore */ }
+  const finalize = () => {
+    if (customSelectState === current) {
+      destroyCustomSelectOverlay();
+      if (restoreFocus && anchor?.isConnected !== false) anchor?.focus?.();
+    }
+  };
+  if (immediate || !interfaceMotionEnabled() || !current.overlay?.classList) {
+    finalize();
+    return;
+  }
+  current.overlay.classList.add("is-exiting");
+  current.closeTimer = window.setTimeout?.(finalize, 180) || 0;
+  if (!current.closeTimer) finalize();
+}
+
+function syncCustomSelectAnchor() {
+  if (!customSelectState) return;
+  if (customSelectState.select?.isConnected === false) {
+    closeCustomSelectPicker({ immediate: true });
+  }
+}
+
+function commitCustomSelectOption(rawValue) {
+  const current = customSelectState;
+  const select = current?.select;
+  if (!select) return;
+  const nextValue = String(rawValue ?? "");
+  const prevValue = String(select.value ?? "");
+  select.value = nextValue;
+  const options = Array.from(select.options || []);
+  for (const opt of options) {
+    if (opt && typeof opt === "object") opt.selected = String(opt.value ?? "") === nextValue;
+  }
+  closeCustomSelectPicker({ restoreFocus: !IS_ANDROID_APP });
+  if (nextValue !== prevValue) {
+    const EventCtor = globalThis.Event;
+    try {
+      select.dispatchEvent?.(EventCtor ? new EventCtor("input", { bubbles: true }) : { type: "input", bubbles: true });
+      select.dispatchEvent?.(EventCtor ? new EventCtor("change", { bubbles: true }) : { type: "change", bubbles: true });
+    } catch {
+      select.dispatchEvent?.({ type: "change", bubbles: true });
+    }
+  }
+}
+
+function positionCustomSelectPopover(select, panel) {
+  if (!select?.getBoundingClientRect || !panel?.style) return;
+  const rect = select.getBoundingClientRect();
+  const vw = Math.max(320, Number(globalThis.innerWidth) || 1280);
+  const vh = Math.max(320, Number(globalThis.innerHeight) || 800);
+  const margin = 12;
+  const width = Math.min(360, vw - margin * 2, Math.max(220, rect.width || 220));
+  const spaceBelow = Math.max(0, vh - rect.bottom - margin - 6);
+  const spaceAbove = Math.max(0, rect.top - margin - 6);
+  const openAbove = spaceBelow < 240 && spaceAbove > spaceBelow;
+  const maxHeight = Math.min(380, Math.max(180, openAbove ? spaceAbove : spaceBelow));
+  const left = Math.max(margin, Math.min(vw - width - margin, rect.left || margin));
+  panel.style.width = `${Math.round(width)}px`;
+  panel.style.left = `${Math.round(left)}px`;
+  panel.style.maxHeight = `${Math.round(maxHeight)}px`;
+  if (openAbove) {
+    panel.style.bottom = `${Math.round(vh - rect.top + 6)}px`;
+    panel.style.top = "auto";
+    panel.style.transformOrigin = "bottom center";
+  } else {
+    panel.style.top = `${Math.round(rect.bottom + 6)}px`;
+    panel.style.bottom = "auto";
+    panel.style.transformOrigin = "top center";
+  }
+}
+
+function renderCustomSelectOptionsList(stateObj, query = "") {
+  if (!stateObj?.listEl || typeof document.createElement !== "function") return;
+  const q = String(query || "").trim().toLowerCase();
+  const listEl = stateObj.listEl;
+  listEl.replaceChildren();
+  const optionButtons = [];
+  let currentGroupNode = null;
+  let groupHasMatch = false;
+
+  const flushPendingGroup = () => {
+    if (currentGroupNode && !groupHasMatch) currentGroupNode.remove?.();
+    currentGroupNode = null;
+    groupHasMatch = false;
+  };
+
+  for (const entry of stateObj.entries) {
+    if (entry.kind === "group") {
+      flushPendingGroup();
+      const labelEl = document.createElement("div");
+      labelEl.className = "kselect-group-label";
+      labelEl.textContent = entry.label;
+      listEl.appendChild(labelEl);
+      currentGroupNode = labelEl;
+      continue;
+    }
+    if (q && !entry.label.toLowerCase().includes(q) && !entry.value.toLowerCase().includes(q)) {
+      continue;
+    }
+    groupHasMatch = true;
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = `kselect-option${entry.selected ? " is-selected" : ""}${entry.disabled ? " is-disabled" : ""}`;
+    btn.setAttribute("role", "option");
+    btn.setAttribute("aria-selected", entry.selected ? "true" : "false");
+    btn.dataset.kselectValue = entry.value;
+    if (entry.disabled) btn.disabled = true;
+
+    const textSpan = document.createElement("span");
+    textSpan.className = "kselect-option-label";
+    textSpan.textContent = entry.label;
+    const checkSpan = document.createElement("span");
+    checkSpan.className = "kselect-check";
+    checkSpan.setAttribute("aria-hidden", "true");
+    checkSpan.innerHTML = KSELECT_CHECK_SVG;
+    btn.appendChild(textSpan);
+    btn.appendChild(checkSpan);
+    listEl.appendChild(btn);
+    optionButtons.push(btn);
+  }
+  flushPendingGroup();
+
+  if (!optionButtons.length) {
+    const emptyEl = document.createElement("div");
+    emptyEl.className = "kselect-empty";
+    emptyEl.textContent = "没有匹配的选项";
+    listEl.appendChild(emptyEl);
+  }
+  stateObj.optionButtons = optionButtons;
+  const selectedIdx = optionButtons.findIndex((btn) => btn.classList?.contains?.("is-selected") && !btn.disabled);
+  const firstEnabledIdx = optionButtons.findIndex((btn) => !btn.disabled);
+  stateObj.focusedIndex = selectedIdx >= 0 ? selectedIdx : firstEnabledIdx;
+  optionButtons.forEach((btn, idx) => btn.classList?.toggle?.("is-focused", idx === stateObj.focusedIndex));
+}
+
+function moveCustomSelectFocus(delta) {
+  const current = customSelectState;
+  const buttons = current?.optionButtons || [];
+  if (!buttons.length) return;
+  let next = typeof current.focusedIndex === "number" ? current.focusedIndex : 0;
+  for (let step = 0; step < buttons.length; step += 1) {
+    next = (next + delta + buttons.length) % buttons.length;
+    if (!buttons[next]?.disabled) {
+      current.focusedIndex = next;
+      buttons.forEach((b, idx) => b.classList?.toggle?.("is-focused", idx === next));
+      buttons[next].scrollIntoView?.({ block: "nearest" });
+      return;
+    }
+  }
+}
+
+function openCustomSelectPicker(select) {
+  if (!isCustomSelectEligible(select)) return false;
+  if (typeof document.createElement !== "function" || !document.body?.appendChild) return false;
+  if (customSelectState && customSelectState.select === select && !customSelectState.closing) {
+    closeCustomSelectPicker();
+    return true;
+  }
+  destroyCustomSelectOverlay();
+
+  const entries = collectCustomSelectEntries(select);
+  const visibleOptionCount = entries.filter((entry) => entry.kind === "option").length;
+  if (!visibleOptionCount) return false;
+
+  const isSheet = IS_ANDROID_APP || Boolean(globalThis.matchMedia?.("(max-width: 899px)")?.matches);
+  const titleText = inferCustomSelectTitle(select);
+
+  const overlay = document.createElement("div");
+  overlay.id = "kokonutSelectOverlay";
+  overlay.className = `kselect-overlay ${isSheet ? "is-sheet" : "is-popover"}`;
+  overlay.setAttribute("role", "presentation");
+
+  const backdrop = document.createElement("div");
+  backdrop.className = "kselect-backdrop";
+  backdrop.setAttribute("aria-hidden", "true");
+
+  const panel = document.createElement("section");
+  panel.className = "kselect-panel";
+  panel.setAttribute("role", "dialog");
+  panel.setAttribute("aria-modal", "true");
+  panel.setAttribute("aria-labelledby", "kselectTitle");
+
+  const handle = document.createElement("div");
+  handle.className = "sheet-handle kselect-handle";
+  handle.setAttribute("aria-hidden", "true");
+
+  const head = document.createElement("header");
+  head.className = "kselect-head";
+
+  const titleWrap = document.createElement("div");
+  titleWrap.className = "kselect-title-wrap";
+  const eyebrow = document.createElement("span");
+  eyebrow.className = "kselect-eyebrow";
+  eyebrow.textContent = "快捷选择";
+  const titleRow = document.createElement("div");
+  titleRow.className = "kselect-title-row";
+  const titleEl = document.createElement("h3");
+  titleEl.id = "kselectTitle";
+  titleEl.className = "kselect-title";
+  titleEl.textContent = titleText;
+  const countEl = document.createElement("span");
+  countEl.className = "kselect-count";
+  countEl.textContent = `${visibleOptionCount} 项`;
+  titleRow.appendChild(titleEl);
+  titleRow.appendChild(countEl);
+  titleWrap.appendChild(eyebrow);
+  titleWrap.appendChild(titleRow);
+
+  const closeBtn = document.createElement("button");
+  closeBtn.type = "button";
+  closeBtn.className = "kselect-close button button-ghost button-small";
+  closeBtn.dataset.kselectClose = "1";
+  closeBtn.setAttribute("aria-label", "关闭选项面板");
+  closeBtn.textContent = "完成";
+  head.appendChild(titleWrap);
+  head.appendChild(closeBtn);
+
+  panel.appendChild(handle);
+  panel.appendChild(head);
+
+  let searchInput = null;
+  if (visibleOptionCount >= 10) {
+    const searchWrapBox = document.createElement("div");
+    searchWrapBox.className = "kselect-search";
+    const inputWrap = document.createElement("span");
+    inputWrap.className = "search-input-wrap";
+    const searchIcon = document.createElement("span");
+    searchIcon.className = "search-input-icon";
+    searchIcon.setAttribute("aria-hidden", "true");
+    searchIcon.innerHTML = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>';
+    searchInput = document.createElement("input");
+    searchInput.id = "kselectSearchInput";
+    searchInput.type = "search";
+    searchInput.placeholder = `搜索${titleText}…`;
+    searchInput.setAttribute("aria-label", `搜索${titleText}`);
+    inputWrap.appendChild(searchIcon);
+    inputWrap.appendChild(searchInput);
+    searchWrapBox.appendChild(inputWrap);
+    panel.appendChild(searchWrapBox);
+  }
+
+  const listEl = document.createElement("div");
+  listEl.className = "kselect-list";
+  listEl.setAttribute("role", "listbox");
+  listEl.setAttribute("aria-labelledby", "kselectTitle");
+  panel.appendChild(listEl);
+
+  overlay.appendChild(backdrop);
+  overlay.appendChild(panel);
+  document.body.appendChild(overlay);
+  select.setAttribute?.("aria-expanded", "true");
+
+  const stateObj = {
+    select,
+    overlay,
+    backdrop,
+    panel,
+    listEl,
+    searchInput,
+    entries,
+    optionButtons: [],
+    focusedIndex: 0,
+    isSheet,
+    openedAt: Date.now(),
+    closing: false,
+    closeTimer: 0
+  };
+  customSelectState = stateObj;
+  renderCustomSelectOptionsList(stateObj, "");
+
+  if (!isSheet) {
+    positionCustomSelectPopover(select, panel);
+  } else {
+    const selectedBtn = stateObj.optionButtons.find((btn) => btn.classList?.contains?.("is-selected"));
+    selectedBtn?.scrollIntoView?.({ block: "center" });
+  }
+
+  overlay.addEventListener?.("click", (event) => {
+    if (customSelectState !== stateObj) return;
+    const optionBtn = event.target?.closest?.("[data-kselect-value]");
+    if (optionBtn && !optionBtn.disabled) {
+      event.preventDefault?.();
+      commitCustomSelectOption(optionBtn.dataset.kselectValue);
+      return;
+    }
+    if (event.target?.closest?.("[data-kselect-close]")) {
+      event.preventDefault?.();
+      closeCustomSelectPicker({ restoreFocus: !isSheet });
+      return;
+    }
+    if (event.target === backdrop || event.target === overlay) {
+      if (Date.now() - stateObj.openedAt < 220) return;
+      closeCustomSelectPicker({ restoreFocus: !isSheet });
+    }
+  });
+
+  if (searchInput) {
+    searchInput.addEventListener?.("input", () => {
+      renderCustomSelectOptionsList(stateObj, searchInput.value);
+    });
+    if (!isSheet) {
+      window.requestAnimationFrame?.(() => searchInput.focus?.());
+    }
+  } else {
+    const focusTarget = stateObj.optionButtons[stateObj.focusedIndex] || closeBtn;
+    if (!isSheet) window.requestAnimationFrame?.(() => focusTarget?.focus?.());
+  }
+
+  if (isSheet) {
+    let sheetDrag = null;
+    panel.addEventListener?.("pointerdown", (event) => {
+      if (event.isPrimary === false || (event.button != null && event.button !== 0)) return;
+      if (event.target?.closest?.("input, [data-kselect-close]")) return;
+      const inHeader = Boolean(event.target?.closest?.(".kselect-handle, .kselect-head"));
+      if (!inHeader && (listEl.scrollTop || 0) > 0) return;
+      sheetDrag = {
+        pointerId: event.pointerId,
+        startY: event.clientY,
+        startX: event.clientX,
+        active: false,
+        dy: 0,
+        vy: 0,
+        lastY: event.clientY,
+        lastTime: event.timeStamp || Date.now()
+      };
+    }, { passive: true });
+
+    panel.addEventListener?.("pointermove", (event) => {
+      if (!sheetDrag || event.pointerId !== sheetDrag.pointerId) return;
+      const dx = (event.clientX || 0) - sheetDrag.startX;
+      const dy = (event.clientY || 0) - sheetDrag.startY;
+      if (!sheetDrag.active) {
+        if (Math.hypot(dx, dy) < 8) return;
+        if (dy <= 0 || Math.abs(dy) < Math.abs(dx) * 1.1) {
+          sheetDrag = null;
+          return;
+        }
+        sheetDrag.active = true;
+      }
+      const now = event.timeStamp || Date.now();
+      const dt = Math.max(8, now - sheetDrag.lastTime);
+      sheetDrag.vy = ((event.clientY || 0) - sheetDrag.lastY) / dt;
+      sheetDrag.lastY = event.clientY || 0;
+      sheetDrag.lastTime = now;
+      sheetDrag.dy = Math.max(0, dy);
+      const panelHeight = Math.max(200, panel.getBoundingClientRect?.().height || 320);
+      overlay.style.setProperty("--kselect-drag-y", `${sheetDrag.dy.toFixed(1)}px`);
+      overlay.style.setProperty("--kselect-backdrop-opacity", String(Math.max(0.2, 1 - sheetDrag.dy / panelHeight).toFixed(3)));
+    }, { passive: true });
+
+    const endSheetDrag = (event) => {
+      if (!sheetDrag || event.pointerId !== sheetDrag.pointerId) return;
+      const d = sheetDrag;
+      sheetDrag = null;
+      if (!d.active) return;
+      const panelHeight = Math.max(200, panel.getBoundingClientRect?.().height || 320);
+      if (d.dy >= Math.min(110, panelHeight * 0.28) || d.vy > 0.52) {
+        closeCustomSelectPicker();
+      } else {
+        overlay.style.removeProperty("--kselect-drag-y");
+        overlay.style.removeProperty("--kselect-backdrop-opacity");
+      }
+    };
+    panel.addEventListener?.("pointerup", endSheetDrag, { passive: true });
+    panel.addEventListener?.("pointercancel", endSheetDrag, { passive: true });
+  }
+
+  return true;
+}
+
+function initCustomSelectSystem() {
+  if (typeof document.addEventListener !== "function") return;
+  document.addEventListener("mousedown", (event) => {
+    if (event.button != null && event.button !== 0) return;
+    const select = resolveCustomSelectTarget(event.target);
+    if (!select) return;
+    event.preventDefault?.();
+    lastCustomSelectGesture = { select, at: Date.now() };
+    openCustomSelectPicker(select);
+  }, true);
+
+  document.addEventListener("click", (event) => {
+    const select = resolveCustomSelectTarget(event.target);
+    if (!select) return;
+    event.preventDefault?.();
+    if (lastCustomSelectGesture.select === select && (Date.now() - lastCustomSelectGesture.at) < 420) {
+      return;
+    }
+    lastCustomSelectGesture = { select, at: Date.now() };
+    select.blur?.();
+    openCustomSelectPicker(select);
+  }, true);
+
+  document.addEventListener("keydown", (event) => {
+    if (isCustomSelectOpen()) {
+      if (event.key === "ArrowDown") {
+        event.preventDefault?.();
+        moveCustomSelectFocus(1);
+      } else if (event.key === "ArrowUp") {
+        event.preventDefault?.();
+        moveCustomSelectFocus(-1);
+      } else if (event.key === "Enter") {
+        const current = customSelectState;
+        const btn = current?.optionButtons?.[current.focusedIndex];
+        if (btn && !btn.disabled && document.activeElement !== current?.searchInput) {
+          event.preventDefault?.();
+          commitCustomSelectOption(btn.dataset.kselectValue);
+        } else if (current?.optionButtons?.length === 1 && !current.optionButtons[0].disabled) {
+          event.preventDefault?.();
+          commitCustomSelectOption(current.optionButtons[0].dataset.kselectValue);
+        }
+      }
+      return;
+    }
+    const target = event.target;
+    if (target?.tagName === "SELECT" && isCustomSelectEligible(target)) {
+      if (event.key === "Enter" || event.key === " " || event.key === "ArrowDown" || event.key === "ArrowUp") {
+        event.preventDefault?.();
+        openCustomSelectPicker(target);
+      }
+    }
+  }, true);
+
+  globalThis.addEventListener?.("resize", () => {
+    if (isCustomSelectOpen()) closeCustomSelectPicker({ immediate: true });
+  });
+}
+
+function initKokonutMotionSystem() {
+  applyThemeMode(readThemeMode(), { syncNative: IS_ANDROID_APP });
+  document.getElementById("themeSwitchButton")?.addEventListener?.("click", (event) => toggleThemeSwitch(event.currentTarget));
+  globalThis.matchMedia?.("(prefers-color-scheme: dark)")?.addEventListener?.("change", () => {
+    if (readThemeMode() === "system") applyThemeMode("system", { syncNative: IS_ANDROID_APP });
+  });
+  bindSmoothDrawer();
+  bindDesktopSidebarHover();
+  bindBellButton();
+  bindHoldButtons();
+  bindSlideToConfirm();
+  bindMoocTearStubs();
+  bindActivityRingHover();
+  bindScheduleUptimeWave();
+  bindCommandPalette();
+  initCustomSelectSystem();
+  startOverviewLiveProgressTicker();
+}
+initKokonutMotionSystem();
+
 bootstrapAccessNetworkFromStore();
 // 桌面扩展保持原有的自动刷新；Android 只在文档加载完成后向原生发送
 // 一次启动握手，由原生并行安排 WebVPN 轻量会话探测和唯一刷新链路。
@@ -15865,12 +22915,21 @@ if (IS_ANDROID_APP) {
   // 原生会话探测与 WebView 的 onPageFinished 存在天然竞争：先渲染稳定的
   // 加载态，再完成本地缓存水合；远程探测只负责随后同步，不得阻塞首屏。
   state.loading = true;
+  hydrateMoocCache();
+  loadMoocCredentialState();
   render();
   bootstrapLocalDashboard().finally(() => {
     // 本地数据已经可交互后才通知原生安排远程探测；断网时这一步仍然会
     // 完成，UNKNOWN 结果不会让 Dashboard 回到 loading 或登录错误页。
     globalThis.AndroidApi?.dashboardReady?.();
+    window.setTimeout(() => refreshMoocTasks({ silent: true }), 800);
   });
 } else {
-  resolveAccessNetwork().finally(() => refresh());
+  hydrateMoocCache();
+  loadMoocCredentialState().finally(() => {
+    resolveAccessNetwork().finally(() => {
+      refresh();
+      refreshMoocTasks({ silent: true });
+    });
+  });
 }

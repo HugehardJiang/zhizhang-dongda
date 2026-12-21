@@ -14,7 +14,7 @@ const el = (id) => ({ id, value: '', dataset: {}, selectedOptions: [],
     if (!listeners.has(type)) listeners.set(type, []);
     listeners.get(type).push(fn);
   },
-  setAttribute() {}, querySelector() { return null; }, querySelectorAll() { return []; } });
+  setAttribute() {}, replaceChildren() {}, querySelector() { return null; }, querySelectorAll() { return []; } });
 const context = { console, Blob, URL, URLSearchParams, TextEncoder, TextDecoder,
   setTimeout() {}, clearTimeout() {}, setInterval() {}, clearInterval() {},
   navigator: {}, location: { href: 'chrome-extension://test/dashboard.html' },

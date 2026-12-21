@@ -16,6 +16,352 @@ chrome.action.onClicked.addListener(() => {
 const PORTAL_URL = "https://webvpn.neu.edu.cn/http/62304135386136393339346365373340baf6bc2bc4cb43c8bc1d6f66c806db";
 const CAMPUS_PORTAL_URL = "https://jwxt.neu.edu.cn/jwapp/sys/homeapp/*default/index.do";
 const LOGIN_METHOD_WECHAT = "wechat";
+const MOOC_ORIGIN = "https://www.icourse163.org";
+const MOOC_HOME_URL = `${MOOC_ORIGIN}/home.htm`;
+const MOOC_LOGIN_URL = `${MOOC_ORIGIN}/member/login.htm`;
+const MOOC_CREDENTIALS_STORAGE_KEY = "zhizhang.moocCredentials.v1";
+let moocAutoLoginInFlight = null;
+const MOOC_READ_ONLY_PATHS = new Set([
+  "/home.htm",
+  "/web/j/memberBean.getUserInfoWithCreate.rpc",
+  "/web/j/learnerCourseRpcBean.getMyLearnedCoursePanelList.rpc",
+  "/web/j/courseBean.getLastLearnedMocTermDto.rpc",
+  "/web/j/mocQuizRpcBean.getOpenQuizInfo.rpc",
+  "/web/j/mocQuizRpcBean.getOpenHomeworkInfo.rpc"
+]);
+
+// 仅允许请求中国大学 MOOC 的只读列表/首页/元数据接口，绝不请求任何答题或交卷接口。
+function isAllowedMoocReadOnlyUrl(urlText = "") {
+  try {
+    const parsed = new URL(String(urlText || ""));
+    if (parsed.origin !== MOOC_ORIGIN) return false;
+    return MOOC_READ_ONLY_PATHS.has(parsed.pathname) || /^\/spoc\/learn\/[^/?#]+$/.test(parsed.pathname);
+  } catch {
+    return false;
+  }
+}
+
+// 仅允许在新标签页中打开慕课首页或测验与作业列表页，绝不打开具体测验/作业作答入口。
+function isAllowedMoocSafeOpenUrl(urlText = "") {
+  try {
+    const parsed = new URL(String(urlText || ""));
+    if (parsed.origin !== MOOC_ORIGIN) return false;
+    const hash = String(parsed.hash || "");
+    if (/^#\/learn\/(?:quiz|quizscore|hw|oj|exam)/i.test(hash)) return false;
+    if (/\/(?:quiz|homework|hw|exam)/i.test(parsed.pathname)) return false;
+    if (parsed.pathname === "/" || parsed.pathname === "/home.htm" || parsed.pathname === "/member/login.htm") return true;
+    if (/^\/mooc\/learn\/[^/?#]+\/assessments$/.test(parsed.pathname)) return true;
+    return /^\/(?:spoc\/)?learn\/[^/?#]+$/.test(parsed.pathname) && (!hash || hash === "#/learn/testlist");
+  } catch {
+    return false;
+  }
+}
+
+async function getMoocCsrfKey() {
+  if (!chrome.cookies?.get) return "";
+  const readCookie = async () => {
+    const cookie = await chrome.cookies.get({ url: `${MOOC_ORIGIN}/`, name: "NTESSTUDYSI" });
+    return String(cookie?.value || "").trim();
+  };
+  let key = await readCookie();
+  if (!key) {
+    try {
+      await fetch(MOOC_HOME_URL, { method: "GET", credentials: "include", cache: "no-store" });
+      key = await readCookie();
+    } catch {
+      // 网络失败时保持为空，交由上层展示离线缓存或登录提示。
+    }
+  }
+  return key;
+}
+
+async function performMoocFetch({ url, method = "GET", body = "", headers = {} } = {}) {
+  const target = String(url || "").trim();
+  if (!isAllowedMoocReadOnlyUrl(target)) {
+    return { ok: false, status: -1, text: "", error: "仅允许访问中国大学 MOOC 只读列表接口" };
+  }
+  const upperMethod = String(method || "GET").toUpperCase();
+  if (upperMethod !== "GET" && upperMethod !== "POST") {
+    return { ok: false, status: -1, text: "", error: "不支持的 MOOC 请求方法" };
+  }
+  const response = await fetch(target, {
+    method: upperMethod,
+    credentials: "include",
+    cache: "no-store",
+    headers: headers && typeof headers === "object" ? headers : {},
+    body: upperMethod === "GET" ? undefined : String(body || "")
+  });
+  return {
+    ok: response.ok,
+    status: response.status,
+    text: await response.text()
+  };
+}
+
+function maskMoocAccount(account = "") {
+  const raw = String(account || "").trim();
+  if (!raw) return "";
+  if (/^1\d{10}$/.test(raw)) return `${raw.slice(0, 3)}****${raw.slice(-4)}`;
+  const at = raw.indexOf("@");
+  if (at > 1) {
+    const local = raw.slice(0, at);
+    return `${local.slice(0, Math.min(2, local.length))}***${raw.slice(at)}`;
+  }
+  return raw.length <= 3 ? "***" : `${raw.slice(0, 2)}***${raw.slice(-2)}`;
+}
+
+async function readMoocStoredCredentialsRaw() {
+  if (!chrome.storage?.local) return { account: "", password: "", autoLogin: true };
+  const stored = await chrome.storage.local.get(MOOC_CREDENTIALS_STORAGE_KEY);
+  const entry = stored?.[MOOC_CREDENTIALS_STORAGE_KEY];
+  if (!entry || typeof entry !== "object") return { account: "", password: "", autoLogin: true };
+  return {
+    account: String(entry.account || "").trim(),
+    password: String(entry.password || ""),
+    autoLogin: entry.autoLogin !== false
+  };
+}
+
+async function getMoocCredentialState() {
+  const saved = await readMoocStoredCredentialsRaw();
+  const hasSaved = Boolean(saved.account && saved.password);
+  return {
+    ok: true,
+    hasSaved,
+    maskedAccount: hasSaved ? maskMoocAccount(saved.account) : "",
+    autoLogin: saved.autoLogin !== false
+  };
+}
+
+async function saveMoocCredentials({ account = "", password = "", autoLogin = true } = {}) {
+  const trimmedAccount = String(account || "").trim();
+  const rawPassword = String(password || "");
+  if (!trimmedAccount) {
+    return { ok: false, error: "请输入中国大学 MOOC 账号（手机号或邮箱）" };
+  }
+  const existing = await readMoocStoredCredentialsRaw();
+  const effectivePassword = rawPassword || (existing.account === trimmedAccount ? existing.password : "");
+  if (!effectivePassword) {
+    return { ok: false, error: "请输入中国大学 MOOC 密码" };
+  }
+  if (!chrome.storage?.local) {
+    return { ok: false, error: "扩展本地存储不可用" };
+  }
+  await chrome.storage.local.set({
+    [MOOC_CREDENTIALS_STORAGE_KEY]: {
+      account: trimmedAccount,
+      password: effectivePassword,
+      autoLogin: Boolean(autoLogin)
+    }
+  });
+  return getMoocCredentialState();
+}
+
+async function clearMoocCredentials() {
+  if (chrome.storage?.local) {
+    await chrome.storage.local.remove(MOOC_CREDENTIALS_STORAGE_KEY);
+  }
+  return getMoocCredentialState();
+}
+
+async function verifyMoocLoggedInSession() {
+  const csrfKey = await getMoocCsrfKey();
+  if (!csrfKey) return false;
+  try {
+    const res = await fetch(`${MOOC_ORIGIN}/web/j/memberBean.getUserInfoWithCreate.rpc?csrfKey=${encodeURIComponent(csrfKey)}`, {
+      method: "POST",
+      credentials: "include",
+      cache: "no-store",
+      headers: {
+        "Content-Type": "application/x-www-form-urlencoded;charset=UTF-8",
+        "edu-script-token": csrfKey
+      },
+      body: ""
+    });
+    if (!res.ok) return false;
+    const data = await res.json();
+    return Number(data?.code) === 0 && Boolean(data?.result?.id);
+  } catch {
+    return false;
+  }
+}
+
+async function clearStaleMoocCookies() {
+  if (!chrome.cookies?.getAll || !chrome.cookies?.remove) return;
+  try {
+    const domains = ["icourse163.org", "reg.163.com"];
+    for (const domain of domains) {
+      const cookies = await chrome.cookies.getAll({ domain }).catch(() => []);
+      for (const cookie of cookies) {
+        if (!cookie?.name || !cookie?.domain) continue;
+        const cleanDomain = String(cookie.domain).replace(/^\./, "");
+        const scheme = cookie.secure ? "https://" : "http://";
+        const url = `${scheme}${cleanDomain}${cookie.path || "/"}`;
+        await chrome.cookies.remove({ url, name: cookie.name }).catch(() => undefined);
+      }
+    }
+  } catch {
+    // best-effort stale session cleanup
+  }
+}
+
+async function runMoocAutoLogin({ background = true } = {}) {
+  if (moocAutoLoginInFlight) return moocAutoLoginInFlight;
+  moocAutoLoginInFlight = (async () => {
+    const saved = await readMoocStoredCredentialsRaw();
+    if (!saved.account || !saved.password) {
+      return { ok: false, error: "尚未保存慕课账号和密码" };
+    }
+    if (await verifyMoocLoggedInSession()) {
+      return { ok: true, alreadyLoggedIn: true };
+    }
+    await clearStaleMoocCookies();
+    const tab = await chrome.tabs.create({ url: MOOC_LOGIN_URL, active: !background });
+    if (!tab?.id) return { ok: false, error: "无法打开中国大学 MOOC 电脑版登录页" };
+    const tabId = tab.id;
+    let submitted = false;
+    const deadline = Date.now() + 18000;
+
+    while (Date.now() < deadline) {
+      try {
+        const results = await executePortalScript(tabId, {
+          target: { tabId, allFrames: true },
+          world: "MAIN",
+          args: [saved.account, saved.password, submitted],
+          func: (account, password, alreadySubmitted) => {
+            const href = String(location.href || "");
+            const isTop = window === window.top;
+            const visible = (el) => {
+              if (!el) return false;
+              const style = window.getComputedStyle(el);
+              const rect = el.getBoundingClientRect();
+              return style.display !== "none" && style.visibility !== "hidden" && rect.width > 0 && rect.height > 0;
+            };
+            const setReactValue = (input, val) => {
+              const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")?.set;
+              if (setter) setter.call(input, val);
+              else input.value = val;
+              input.dispatchEvent(new Event("input", { bubbles: true }));
+              input.dispatchEvent(new Event("change", { bubbles: true }));
+              input.dispatchEvent(new Event("blur", { bubbles: true }));
+            };
+
+            if (isTop && /^https:\/\/www\.icourse163\.org\//i.test(href) && !/\/member\/login\.htm/i.test(href)) {
+              return { topReady: true, href };
+            }
+
+            if (isTop && /\/member\/login\.htm/i.test(href)) {
+              const isPhone = /^1\d{10}$/.test(account);
+              const tabs = Array.from(document.querySelectorAll(".ux-tabs-underline_hd li, .ux-urs-login-urs-tabs li, [role='tab']"));
+              const desired = tabs.find((item) => {
+                const txt = String(item.innerText || item.textContent || "");
+                return isPhone ? /手机/.test(txt) : /邮箱|网易/.test(txt);
+              });
+              if (desired && !/z-sel|active/i.test(String(desired.className || ""))) {
+                desired.click();
+                return { switchedTab: true };
+              }
+            }
+
+            const bodyText = String(document.body?.innerText || "");
+            const hasVisibleChallenge = Array.from(document.querySelectorAll('[class*="yidun"], [class*="captcha"], .j-captcha, .nc-container, input[name*="captcha" i]')).some(visible)
+              || (/拖动滑块|点击完成验证|安全验证|请输入短信验证码|人机验证/.test(bodyText) && /reg\.icourse163\.org|reg\.163\.com|icourse163\.org/i.test(href));
+            if (hasVisibleChallenge) {
+              return { challenge: true };
+            }
+
+            const errEl = Array.from(document.querySelectorAll('.ferrorhead, .u-error, .m-error, .j-error')).find(visible);
+            if (errEl) {
+              const errMsg = String(errEl.innerText || errEl.textContent || "").trim();
+              if (/错误|不存在|频繁|失败|冻结|未注册/.test(errMsg)) {
+                return { loginError: errMsg };
+              }
+            }
+
+            const isPhoneAccount = /^1\d{10}$/.test(account);
+            if (!isTop && /reg\.icourse163\.org|reg\.163\.com/i.test(href)) {
+              const hasPhoneUi = Boolean(document.querySelector('#phoneipt, a.tab0'));
+              const hasEmailUi = Boolean(document.querySelector('input.dlemail, input[data-type="email"]'));
+              if (isPhoneAccount && !hasPhoneUi) return { waiting: true };
+              if (!isPhoneAccount && !hasEmailUi) return { waiting: true };
+            }
+
+            const pwdInput = Array.from(document.querySelectorAll('input[type="password"], input[name="password"], input[name="passwd"]')).find(visible);
+            if (!pwdInput) {
+              const pwdSwitch = document.querySelector('a.tab0')
+                || Array.from(document.querySelectorAll('a, span, button')).find((el) => visible(el) && /使用密码|密码登录|密码验证/.test(String(el.innerText || el.textContent || "")));
+              if (pwdSwitch && visible(pwdSwitch)) {
+                pwdSwitch.click();
+                return { switchedPwdMode: true };
+              }
+              return { waiting: true };
+            }
+
+            const formScope = pwdInput.closest("form") || document;
+            const userInput = isPhoneAccount
+              ? (visible(formScope.querySelector('#phoneipt')) ? formScope.querySelector('#phoneipt') : Array.from(formScope.querySelectorAll('input[type="tel"], input[type="text"], input[name="phone"], input[name="email"]')).find((el) => visible(el) && el !== pwdInput))
+              : Array.from(formScope.querySelectorAll('input.dlemail, input[data-type="email"], input[name="email"], input[type="email"], input[type="text"], input[name="username"]')).find((el) => visible(el) && el !== pwdInput);
+            if (!userInput) return { waiting: true };
+
+            if (!alreadySubmitted) {
+              setReactValue(userInput, account);
+              setReactValue(pwdInput, password);
+              const unloginInput = formScope.querySelector('input#un-login, input[type="checkbox"]');
+              if (unloginInput && !unloginInput.checked) unloginInput.click();
+              const checkboxLabel = formScope.querySelector('.u-checkbox');
+              if (checkboxLabel && !/u-checkbox-select/i.test(String(checkboxLabel.className || ""))) checkboxLabel.click();
+              const submitBtn = isPhoneAccount
+                ? (formScope.querySelector('a#submitBtn') || Array.from(formScope.querySelectorAll('a.u-loginbtn, button[type="submit"], button')).find((el) => visible(el) && /登\s*录|submit/i.test(String(el.innerText || el.textContent || el.value || ""))))
+                : (formScope.querySelector('a#dologin') || Array.from(formScope.querySelectorAll('a.u-loginbtn, button[type="submit"], button')).find((el) => visible(el) && /登\s*录|submit/i.test(String(el.innerText || el.textContent || el.value || ""))));
+              if (submitBtn && visible(submitBtn)) {
+                submitBtn.click();
+                return { submitted: true };
+              }
+            }
+            return { waiting: true };
+          }
+        });
+
+        const frames = results.map((r) => r?.result).filter(Boolean);
+        if (frames.some((f) => f.challenge)) {
+          await chrome.tabs.update(tabId, { active: true }).catch(() => undefined);
+          return {
+            ok: false,
+            challengeRequired: true,
+            message: "网易登录需要人工完成安全验证，已为你打开电脑版登录页"
+          };
+        }
+        const errFrame = frames.find((f) => f.loginError);
+        if (errFrame) {
+          await chrome.tabs.update(tabId, { active: true }).catch(() => undefined);
+          return { ok: false, error: errFrame.loginError };
+        }
+        if (frames.some((f) => f.submitted)) submitted = true;
+        if (frames.some((f) => f.topReady) && await verifyMoocLoggedInSession()) {
+          if (background) await chrome.tabs.remove(tabId).catch(() => undefined);
+          return { ok: true, loggedIn: true };
+        }
+      } catch {
+        // 标签页正在跳转或加载中，短暂等待后继续轮询。
+      }
+      await delay(450);
+    }
+
+    if (await verifyMoocLoggedInSession()) {
+      if (background) await chrome.tabs.remove(tabId).catch(() => undefined);
+      return { ok: true, loggedIn: true };
+    }
+    await chrome.tabs.update(tabId, { active: true }).catch(() => undefined);
+    return {
+      ok: false,
+      challengeRequired: true,
+      message: "自动登录需要你确认或完成验证，已为你打开电脑版登录页"
+    };
+  })().finally(() => {
+    moocAutoLoginInFlight = null;
+  });
+  return moocAutoLoginInFlight;
+}
 const CURRICULUM_PENDING_KEY = "zhizhang.curriculumBootstrap";
 const CURRICULUM_PENDING_MAX_AGE_MS = 10 * 60 * 1000;
 const CURRICULUM_NAVIGATION_TIMEOUT_MS = 18000;
@@ -936,6 +1282,49 @@ async function readCurriculumFromPortalTab(planId, planName = "", preferredTabId
 }
 
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
+  if (message?.type === "mooc-get-csrf") {
+    getMoocCsrfKey()
+      .then((csrfKey) => sendResponse({ ok: true, csrfKey }))
+      .catch((error) => sendResponse({ ok: false, csrfKey: "", error: error?.message || "无法读取 MOOC 登录凭据" }));
+    return true;
+  }
+  if (message?.type === "mooc-fetch") {
+    performMoocFetch(message)
+      .then((data) => sendResponse(data))
+      .catch((error) => sendResponse({ ok: false, status: 0, text: "", error: error?.message || "MOOC 请求失败" }));
+    return true;
+  }
+  if (message?.type === "open-mooc-url") {
+    const target = isAllowedMoocSafeOpenUrl(message.url) ? String(message.url) : MOOC_HOME_URL;
+    chrome.tabs.create({ url: target, active: true })
+      .then((tab) => sendResponse({ ok: true, tabId: tab?.id || null }))
+      .catch((error) => sendResponse({ ok: false, error: error?.message || "无法打开慕课页面" }));
+    return true;
+  }
+  if (message?.type === "mooc-get-credential-state") {
+    getMoocCredentialState()
+      .then((data) => sendResponse(data))
+      .catch((error) => sendResponse({ ok: false, hasSaved: false, error: error?.message || "无法读取慕课账号配置" }));
+    return true;
+  }
+  if (message?.type === "mooc-save-credentials") {
+    saveMoocCredentials(message)
+      .then((data) => sendResponse(data))
+      .catch((error) => sendResponse({ ok: false, error: error?.message || "无法保存慕课账号配置" }));
+    return true;
+  }
+  if (message?.type === "mooc-clear-credentials") {
+    clearMoocCredentials()
+      .then((data) => sendResponse(data))
+      .catch((error) => sendResponse({ ok: false, error: error?.message || "无法清除慕课账号配置" }));
+    return true;
+  }
+  if (message?.type === "mooc-auto-login") {
+    runMoocAutoLogin({ background: message.background !== false })
+      .then((data) => sendResponse(data))
+      .catch((error) => sendResponse({ ok: false, error: error?.message || "慕课自动登录失败" }));
+    return true;
+  }
   if (message?.type === "open-portal-login") {
     openPortalLogin(message.method === LOGIN_METHOD_WECHAT ? LOGIN_METHOD_WECHAT : "password", message.url)
       .then((data) => sendResponse(data))

@@ -58,7 +58,7 @@ function harness() {
     cacheSafeValue, cacheTermSnapshot, applyCachedTermSnapshot, persistPersonalCache, hydratePersonalCache,
     readPersonalCacheEnvelope, personalCacheStatusText, schoolPersonalScheduleRows, courseArrangementRows,
     courseIndexForScope, renderCourseRowsTable, schoolScheduleOccurrenceKey, clearPersonalCache,
-    loadTermData, render, renderRefreshProgress, hasCachedPersonalDomain, setRequests(home, grid) { getHome=home; postNativeScheduleDetail=grid;
+    loadTermData, render, renderRefreshProgress, hasCachedPersonalDomain, mapExam, renderExams, setRequests(home, grid) { getHome=home; postNativeScheduleDetail=grid;
       loadFullScores=async()=>[]; loadAllScoreRows=async()=>({rows:[]}); getScore=async()=>({}); },
     setSequence(n) { refreshRequestSequence=n; }, scheduleExportRows };`;
   vm.runInNewContext(code, context, { filename: 'dashboard.js' });
@@ -226,5 +226,102 @@ assert.equal(profiles.get('20250001').termSnapshots['TERM-B'].scheduleDetail.len
   t.state.data.exams = [];t.state.loading = true;t.render();
   assert.ok(elements.get('content').innerHTML.includes('暂无考试'));
   assert.ok(!elements.get('content').innerHTML.includes('skeleton-exams'));
+
+  // Pre-existing buggy caches containing duplicate list+grid occurrences due
+  // to reordered multi-teacher strings must collapse cleanly on hydration and
+  // keep the grid teachingClassId & clock range even if one source fails next.
+  const buggyListOcc = {
+    courseRecordVersion: 1,
+    courseId: 'course:["人工智能导论","a1308000022"]',
+    name: '人工智能导论',
+    code: 'A1308000022',
+    catalogCode: 'A1308000022',
+    teachingClassId: '',
+    teacher: '吴子扬,刘晓玉,郭世毅,宋扬,王璐',
+    weeks: '10-17周',
+    weekday: '星期三',
+    section: '第1-2节',
+    time: '10-17周 星期三 第1-2节',
+    campus: '南湖校区',
+    location: '大成213',
+    credit: '2',
+    occurrenceRecord: true
+  };
+  const buggyGridOcc = {
+    courseRecordVersion: 1,
+    courseId: 'course:["人工智能导论","a117877"]',
+    name: '人工智能导论',
+    code: 'A117877',
+    catalogCode: 'A1308000022',
+    teachingClassId: 'A117877',
+    teacher: '郭世毅,宋扬,王璐,吴子扬,刘晓玉',
+    weeks: '10-17周',
+    weekday: '星期三',
+    section: '第1-2节',
+    time: '10-17周 星期三 第1-2节 08:00-09:40',
+    campus: '南湖校区',
+    location: '大成213',
+    credit: '2.0',
+    occurrenceRecord: true
+  };
+  t.state.termCode = 'BUGGY-DUP';
+  t.state.personalCache.workingSnapshots = {};
+  t.state.personalCache.termSnapshots['BUGGY-DUP'] = {
+    scores: [],
+    exams: [],
+    courses: [{ ...buggyGridOcc, occurrenceRecord: false }],
+    scheduleDetail: [buggyListOcc, buggyGridOcc]
+  };
+  assert.equal(t.applyCachedTermSnapshot('BUGGY-DUP'), true);
+  assert.equal(t.state.data.scheduleDetail.length, 1);
+  assert.equal(t.schoolPersonalScheduleRows().length, 1);
+  assert.equal(t.schoolPersonalScheduleRows()[0].teachingClassId, 'A117877');
+  assert.ok(t.schoolPersonalScheduleRows()[0].time.includes('08:00-09:40'));
+  const partialAfterDup = t.reconcileScheduleSources(
+    t.state.personalCache.termSnapshots['BUGGY-DUP'],
+    ok([{ courseName: '人工智能导论', courseNo: 'A1308000022', courseSerialNum: 'A117877', classDateAndPlace: '10-17周[理论]/星期三/第一节-第二节/吴子扬[主讲],刘晓玉[辅讲],郭世毅[主讲],宋扬[主讲],王璐[主讲]/大成213' }]),
+    failed,
+    now2
+  );
+  assert.equal(partialAfterDup.scheduleDetail.length, 1);
+  assert.equal(partialAfterDup.scheduleDetail[0].teachingClassId, 'A117877');
+  assert.ok(partialAfterDup.scheduleDetail[0].time.includes('08:00-09:40'));
+
+  // Exam session ("第几场") and unarranged status must survive cache serialization
+  // even though PERSONAL_CACHE_SECRET_KEY strips the raw `session` property.
+  const examWithSlot = t.mapExam({
+    taskId: 'exam-slot-1',
+    courseName: '马克思主义基本原理',
+    courseNo: 'A3505000018',
+    examPlace: '实验楼610',
+    examSeatNo: '31',
+    examTimeDescription: '2027年01月06日 14:00-14:35(星期三第5场)',
+    examDate: '2027-01-06 00:00:00',
+    examType: '期末考试'
+  });
+  const unarrCachedExam = t.mapExam({
+    KSRWID: 'exam-unarr-1',
+    KCM: '模拟电子技术基础',
+    KCH: 'A1307000063',
+    SKJS: '田亚男,沈鸿媛',
+    KSLXDM_DISPLAY: '期末考试'
+  }, { unarranged: true });
+  t.state.data = { ...t.emptyPersonalData(), exams: [examWithSlot, unarrCachedExam] };
+  const examSnapshot = JSON.parse(JSON.stringify(t.cacheTermSnapshot()));
+  assert.equal(examSnapshot.exams[0].session, undefined, 'raw session key stays stripped by secret filter');
+  assert.equal(examSnapshot.exams[0].examSlot, '第5场');
+  assert.equal(examSnapshot.exams[1].unarranged, true);
+  t.state.termCode = 'EXAM-CACHE-TERM';
+  t.state.view = 'exams';
+  t.state.personalCache.workingSnapshots = {};
+  t.state.personalCache.termSnapshots['EXAM-CACHE-TERM'] = examSnapshot;
+  assert.equal(t.applyCachedTermSnapshot('EXAM-CACHE-TERM'), true);
+  assert.equal(t.state.data.exams[0].session, '第5场');
+  assert.equal(t.state.data.exams[0].examSlot, '第5场');
+  const cachedExamHtml = t.renderExams();
+  assert.ok(cachedExamHtml.includes('第5场'), 'cached exam must still show 第5场');
+  assert.ok(cachedExamHtml.includes('未排考考试'), 'cached unarranged exam must render');
+  assert.ok(cachedExamHtml.includes('模拟电子技术基础'));
+
   console.log('cache reliability tests: PASS');
 })().catch(error => { console.error(error); process.exitCode = 1; });

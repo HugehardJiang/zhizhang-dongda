@@ -9,11 +9,16 @@ android/local.properties
 android/build/
 android/app/build/
 
-# Local release staging files
+# Local release staging & compiled APKs (distributed via GitHub Releases)
 .release/
+/*.apk
+
+# Local-only private login module & confidential guide (never commit)
+登录系统开发指南.md
+android/app/src/privateLogin/
+tests/private/
 
 # Local credentials and environment overrides
 .env
 .env.*
 !.env.example
-

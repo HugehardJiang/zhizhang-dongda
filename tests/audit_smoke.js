@@ -37,15 +37,19 @@ const dashboardPath = path.join(__dirname, '..', 'dashboard.js');
 let code = fs.readFileSync(dashboardPath, 'utf8');
 code = code.replace(/\n\/\/ 桌面扩展保持原有的自动刷新[\s\S]*$/, '\n');
 code += `
+const originalRequestJsonForTest = requestJson;
 globalThis.__auditTest = {
-  parseExamDate, normalizeCalendarDate, escapeHtml, mergeCurriculumPlans,
+  parseExamDate, mapExam, mergeExamSources, normalizeCachedExamRows, normalizeCalendarDate, escapeHtml, mergeCurriculumPlans,
   allScheduleApiPath, mapScheduleType, scheduleTypeKind, normalizedScheduleAction,
   isSupportedAllScheduleType, allScheduleDetailIdentity, scheduleDetailTypeCodes,
   isAllSchedulePermissionError, mapCourse, parseDay, parseSectionRange, courseWeekNumbers,
   splitScheduleSegments, expandMappedCourse, expandCourseRows, mergeCourseSources,
   splitCampusLocationText, campusTextFromValues, courseLocationText, courseDisplayDetailText,
   renderScheduleGrid,
-  mergePersonalCourseSources,
+  mergePersonalCourseSources, reconcileScheduleSources, inspectScheduleResponse, findArrangedScheduleList, postNativeScheduleDetail, comparableTeacherTokens, courseTeachersConflict,
+  preferredAcademicStudentRole, ensureAcademicStudentRole, resetAcademicStudentRoleCheck,
+  setRequestJson(fn) { requestJson = fn; },
+  resetRequestJson() { requestJson = originalRequestJsonForTest; },
   calculateAverageGpa, courseIndexForScope,
   courseAtScopeIndex, courseRowsForScope, queryAllSchedule, loadAllScheduleList,
   currentAcademicWeekNumber, defaultPersonalScheduleWeek, scheduleWeekValue, scheduleWeekDateForDay,
@@ -59,6 +63,8 @@ globalThis.__auditTest = {
   curriculumScoreLogicalKey, curriculumScoreGroups, curriculumBestScore, curriculumCourseCompletion,
   curriculumCategoryFallbackRecords, curriculumPdfCompletion,
   scoreRowDeduplicationKey, dedupeGpaRows, mergeScoreRows,
+  meaningfulDisplayValue, estimateNeuCourseGpa, resolvedCourseGpaDisplay, reconcileTermScoreRows,
+  renderScores, renderRefreshProgress,
   normalizeLocalScheduleItem, localScheduleItemToCourseRow, mergedPersonalScheduleRows,
   cacheScheduleDetailRows, cacheTermSnapshot, applyCachedTermSnapshot, schoolPersonalScheduleRows,
   compareScheduleItemsOverlap, SCHEDULE_COLLISION_STATUS, filterCoursesForDate, overviewTodayCourses, overviewNextCourse, schoolScheduleOccurrenceKey,
@@ -71,8 +77,10 @@ globalThis.__auditTest = {
   currentTermCandidates, configuredCurrentTermCode, currentTermCodeFor, applyCurrentTermDefaults,
   scoreReminderFingerprint, scoreReminderStorageKey, queueNewScoreReminder,
   currentScoreReminder, acknowledgeCurrentScoreReminder, renderNewScoreReminderModal,
+  examReminderFingerprint, examReminderStorageKey, queueNewExamReminder,
+  currentExamReminder, acknowledgeCurrentExamReminder, renderNewExamReminderModal,
   localScheduleStorageKey, localScheduleProfileKey, localSchedulePayload,
-  scheduleCsvHasRows, renderPersonal, renderOverview, renderOverviewPriority, renderSettings, renderCourseDetailModal,
+  scheduleCsvHasRows, renderPersonal, renderOverview, renderOverviewPriority, renderExams, renderSettings, renderCourseDetailModal,
   personalScheduleActions, localScheduleAiPrompt, localScheduleTransferPeriodTimes, localScheduleTransferPeriodLines,
   localScheduleTransferParseDate, localScheduleTransferWeekNumbers, localScheduleTransferContext,
   localScheduleTransferAcademicInfo, localScheduleTransferInferSections, normalizeLocalScheduleImportItems, parseLocalScheduleTransferText,
@@ -542,6 +550,258 @@ const t = global.__auditTest;
   t.state.terms = savedScoreReminderFixture.terms;
   t.state.data.scores = savedScoreReminderFixture.scores;
   t.state.scoreReminder.pendingByScope = savedScoreReminderFixture.pendingByScope;
+
+  // Course row GPA fallback & meta formatting + reminder persistence while refreshing
+  assert.strictEqual(t.estimateNeuCourseGpa('98'), '4.8');
+  assert.strictEqual(t.estimateNeuCourseGpa('90'), '4.0');
+  assert.strictEqual(t.estimateNeuCourseGpa('55'), '0.0');
+  assert.strictEqual(t.estimateNeuCourseGpa('合格'), '');
+  const homeOnlyRow = { KCM: '复变函数与积分变换', XF: '2.5', XSZCJ: '98' };
+  const enrichedRows = t.reconcileTermScoreRows(
+    '2026-2027-1',
+    [],
+    [homeOnlyRow],
+    [],
+    [],
+    [{ name: '复变函数与积分变换', code: 'A1023', credit: '2.5', nature: '必修' }],
+    {}
+  );
+  assert.strictEqual(enrichedRows.length, 1);
+  assert.strictEqual(enrichedRows[0].gpa, '4.8');
+  assert.strictEqual(enrichedRows[0].gpaEstimated, true);
+  assert.strictEqual(enrichedRows[0].nature, '必修');
+
+  const savedScoresFixture2 = { view: t.state.view, loading: t.state.loading, termCode: t.state.termCode, studentId: t.state.studentId, scores: t.state.data.scores, pending: t.state.scoreReminder.pendingByScope };
+  t.state.view = 'scores';
+  t.state.termCode = '2026-2027-1';
+  t.state.studentId = '20250001';
+  t.state.data.scores = enrichedRows;
+  t.state.filters.scores = '';
+  const scoresHtml = t.renderScores();
+  assert.ok(scoresHtml.includes('2.5 学分 · 绩点 4.8 · 必修'), 'mobile score row renders GPA and course nature cleanly');
+  assert.ok(!scoresHtml.includes('绩点 —'), 'score card never shows placeholder GPA for numeric score');
+  assert.ok(!scoresHtml.includes('· —'), 'score card never renders trailing placeholder dash');
+
+  // Reminder modal remains visible even while loading=true triggers renderRefreshProgress()
+  t.state.loading = true;
+  t.state.scoreReminder.pendingByScope = {};
+  const reminderScope = t.scoreReminderStorageKey('2026-2027-1', '20250001');
+  t.queueNewScoreReminder('2026-2027-1', enrichedRows, [{ name: '旧课程', code: 'X1', credit: '2', score: '85', gpa: '3.5' }]);
+  const activeReminder = t.currentScoreReminder();
+  assert.ok(activeReminder && activeReminder.rows.length === 1, 'currentScoreReminder persists during background refresh when scores already exist');
+  assert.ok(reminderScope);
+  t.state.view = savedScoresFixture2.view;
+  t.state.loading = savedScoresFixture2.loading;
+  t.state.termCode = savedScoresFixture2.termCode;
+  t.state.studentId = savedScoresFixture2.studentId;
+  t.state.data.scores = savedScoresFixture2.scores;
+  t.state.scoreReminder.pendingByScope = savedScoresFixture2.pending;
+
+  // Exam mapping & merging: extract examSlot/session and seat ZWH, mark
+  // notArranged entries as unarranged (ignoring internal KSRQ), deduplicate
+  // scheduled sources, and drop unarranged once scheduled.
+  const mappedHomeExam = t.mapExam({
+    taskId: 'task-1',
+    courseName: '复变函数与积分变换',
+    courseNo: 'A1501000080',
+    examPlace: '冶金馆中心考场4',
+    examSeatNo: '3',
+    examTimeDescription: '2026年10月29日 14:00-15:00(星期四第4场)',
+    examDate: '2026-10-29 00:00:00',
+    teachers: '袁媛',
+    examType: '期末考试'
+  });
+  assert.strictEqual(mappedHomeExam.examSlot, '第4场');
+  assert.strictEqual(mappedHomeExam.session, '第4场');
+  assert.strictEqual(mappedHomeExam.seat, '3');
+  assert.strictEqual(mappedHomeExam.unarranged, false);
+
+  const mappedUnarrangedExam = t.mapExam({
+    KSRWID: 'task-unarr',
+    KCM: '模拟电子技术基础',
+    KCH: 'A1307000063',
+    KSRQ: '2026-12-28',
+    SKJS: '田亚男,沈鸿媛',
+    KSLXDM_DISPLAY: '期末考试'
+  }, { unarranged: true });
+  assert.strictEqual(mappedUnarrangedExam.unarranged, true);
+  assert.strictEqual(mappedUnarrangedExam.status, '未排考');
+  assert.strictEqual(mappedUnarrangedExam.dateKey, '');
+  assert.strictEqual(mappedUnarrangedExam.date, '未排考');
+
+  const mergedExams = t.mergeExamSources(
+    [{
+      taskId: 'task-1',
+      courseName: '复变函数与积分变换',
+      courseNo: 'A1501000080',
+      examPlace: '冶金馆中心考场4',
+      examSeatNo: '3',
+      examTimeDescription: '2026年10月29日 14:00-15:00(星期四第4场)',
+      examDate: '2026-10-29 00:00:00',
+      teachers: '袁媛',
+      examType: '期末考试'
+    }],
+    {
+      datas: {
+        queryMyExamArrangeMent: {
+          arranged: [{
+            KSRWID: 'task-1',
+            KCM: '复变函数与积分变换',
+            KCH: 'A1501000080',
+            JASMC: '冶金馆中心考场4',
+            ZWH: 3,
+            KSRQ: '2026-10-29',
+            KSSJ: '14:00',
+            JSSJ: '15:00',
+            KSSJMS: '2026年10月29日 14:00-15:00(星期四第4场)',
+            SKJS: '袁媛',
+            KSLXDM_DISPLAY: '期末考试'
+          }],
+          notArranged: [{
+            KSRWID: 'task-unarr',
+            KCM: '模拟电子技术基础',
+            KCH: 'A1307000063',
+            KSRQ: '2026-12-28',
+            SKJS: '田亚男,沈鸿媛',
+            KSLXDM_DISPLAY: '期末考试'
+          }]
+        }
+      }
+    },
+    null,
+    true
+  );
+  assert.strictEqual(mergedExams.length, 2);
+  assert.strictEqual(mergedExams[0].examSlot, '第4场');
+  assert.strictEqual(mergedExams[1].unarranged, true);
+
+  // Once task-unarr appears in scheduled exams, the duplicate unarranged copy is dropped.
+  const promotedExams = t.mergeExamSources(
+    [{
+      taskId: 'task-unarr',
+      courseName: '模拟电子技术基础',
+      courseNo: 'A1307000063',
+      examPlace: '大成101',
+      examSeatNo: '12',
+      examTimeDescription: '2026年12月28日 09:00-11:00(星期一第1场)',
+      examDate: '2026-12-28 00:00:00',
+      teachers: '田亚男,沈鸿媛',
+      examType: '期末考试'
+    }],
+    {
+      datas: {
+        queryMyExamArrangeMent: {
+          arranged: [],
+          notArranged: [{
+            KSRWID: 'task-unarr',
+            KCM: '模拟电子技术基础',
+            KCH: 'A1307000063',
+            KSRQ: '2026-12-28',
+            SKJS: '田亚男,沈鸿媛',
+            KSLXDM_DISPLAY: '期末考试'
+          }]
+        }
+      }
+    },
+    null,
+    true
+  );
+  assert.strictEqual(promotedExams.length, 1);
+  assert.strictEqual(promotedExams[0].unarranged, false);
+
+  // New-exam alerts mirror score alerts: per student × term isolation, silent
+  // initial baseline, alerts on new exams or unarranged -> scheduled transition,
+  // and ignores countdown/examSlot differences on pre-upgrade cached entries.
+  const savedExamReminderFixture = {
+    studentId: t.state.studentId,
+    termCode: t.state.termCode,
+    view: t.state.view,
+    loading: t.state.loading,
+    terms: t.state.terms,
+    exams: t.state.data.exams,
+    pendingByScope: t.state.examReminder.pendingByScope
+  };
+  const oldExam = t.mapExam({
+    taskId: 'exam-old',
+    courseName: '高等数学',
+    courseNo: 'A1001',
+    examPlace: '教101',
+    examSeatNo: '10',
+    examTimeDescription: '2027年01月05日 09:00-11:00(星期二第1场)',
+    examDate: '2027-01-05 00:00:00',
+    examType: '期末考试'
+  });
+  const newScheduledExam = t.mapExam({
+    taskId: 'exam-new',
+    courseName: '大学物理',
+    courseNo: 'A1002',
+    examPlace: '教202',
+    examSeatNo: '25',
+    examTimeDescription: '2027年01月08日 14:00-16:00(星期五第4场)',
+    examDate: '2027-01-08 00:00:00',
+    examType: '期末考试'
+  });
+  const unarrExam = t.mapExam({
+    KSRWID: 'exam-unarr',
+    KCM: '模拟电子技术基础',
+    KCH: 'A1307000063',
+    KSLXDM_DISPLAY: '期末考试'
+  }, { unarranged: true });
+  const unarrPromotedExam = t.mapExam({
+    taskId: 'exam-unarr',
+    courseName: '模拟电子技术基础',
+    courseNo: 'A1307000063',
+    examPlace: '大成201',
+    examSeatNo: '18',
+    examTimeDescription: '2027年01月10日 09:00-11:00(星期日第1场)',
+    examDate: '2027-01-10 00:00:00',
+    examType: '期末考试'
+  });
+  t.state.studentId = '20250001';
+  t.state.termCode = '2026-2027-1';
+  t.state.view = 'exams';
+  t.state.loading = false;
+  t.state.terms = [{ code: '2026-2027-1', name: '2026-2027学年秋季学期' }, { code: '2025-2026-1', name: '2025-2026学年秋季学期' }];
+  t.state.examReminder.pendingByScope = {};
+  // Silent initial snapshot without cache.
+  assert.deepStrictEqual(t.queueNewExamReminder('2026-2027-1', [oldExam]), []);
+  assert.strictEqual(t.currentExamReminder(), null);
+  // Pre-upgrade cache lacking examSlot/session must not trigger false alert.
+  const preUpgradeExam = { ...oldExam, examSlot: '', session: '', countdown: '距考试 99 天' };
+  assert.strictEqual(
+    t.examReminderFingerprint(preUpgradeExam, '2026-2027-1'),
+    t.examReminderFingerprint(oldExam, '2026-2027-1')
+  );
+  // New scheduled exam triggers modal.
+  assert.deepStrictEqual(t.queueNewExamReminder('2026-2027-1', [oldExam, newScheduledExam], [oldExam]), [newScheduledExam]);
+  assert.strictEqual(t.currentExamReminder().rows.length, 1);
+  assert.ok(t.renderNewExamReminderModal().includes('有新考试安排'));
+  assert.ok(t.renderNewExamReminderModal().includes('大学物理'));
+  t.state.data.exams = [oldExam, newScheduledExam];
+  t.acknowledgeCurrentExamReminder();
+  assert.strictEqual(t.currentExamReminder(), null);
+  assert.deepStrictEqual(t.queueNewExamReminder('2026-2027-1', [oldExam, newScheduledExam], [oldExam]), []);
+  // Unarranged exam appearing triggers reminder, and transitioning to scheduled triggers again.
+  assert.deepStrictEqual(t.queueNewExamReminder('2026-2027-1', [oldExam, newScheduledExam, unarrExam], [oldExam, newScheduledExam]), [unarrExam]);
+  assert.ok(t.renderNewExamReminderModal().includes('未排考'));
+  t.state.data.exams = [oldExam, newScheduledExam, unarrExam];
+  t.acknowledgeCurrentExamReminder();
+  assert.deepStrictEqual(t.queueNewExamReminder('2026-2027-1', [oldExam, newScheduledExam, unarrPromotedExam], [oldExam, newScheduledExam, unarrExam]), [unarrPromotedExam]);
+  assert.strictEqual(t.currentExamReminder().rows[0].name, '模拟电子技术基础');
+  t.state.data.exams = [oldExam, newScheduledExam, unarrPromotedExam];
+  t.acknowledgeCurrentExamReminder();
+  // Historical term with no baseline or cache seeds silently.
+  assert.notStrictEqual(t.examReminderStorageKey('2026-2027-1', '20250001'), t.examReminderStorageKey('2025-2026-1', '20250001'));
+  t.state.termCode = '2025-2026-1';
+  assert.deepStrictEqual(t.queueNewExamReminder('2025-2026-1', [oldExam, newScheduledExam], []), []);
+  assert.strictEqual(t.currentExamReminder(), null);
+  t.state.studentId = savedExamReminderFixture.studentId;
+  t.state.termCode = savedExamReminderFixture.termCode;
+  t.state.view = savedExamReminderFixture.view;
+  t.state.loading = savedExamReminderFixture.loading;
+  t.state.terms = savedExamReminderFixture.terms;
+  t.state.data.exams = savedExamReminderFixture.exams;
+  t.state.examReminder.pendingByScope = savedExamReminderFixture.pendingByScope;
 
   // Configured first-week Sunday drives only the personal schedule default.
   const today = new Date();
@@ -1325,6 +1585,75 @@ const t = global.__auditTest;
   ], []);
   assert.strictEqual(mergedCourses.length, 2);
 
+  // List and grid endpoints can return the same multi-teacher course with
+  // different teacher ordering (e.g. courses.do vs getMyScheduleDetail.do) and
+  // courseSerialNum / courseNo aliases. They must merge into one course with
+  // grid authority preserved rather than rendering duplicate side-by-side cards.
+  const aiListRow = {
+    credit: 2,
+    classId: 'A117877',
+    courseName: '人工智能导论',
+    courseNo: 'A1308000022',
+    courseSerialNum: 'A117877',
+    classDateAndPlace: '10-17周[理论]/星期五/第五节-第六节/吴子扬[主讲],刘晓玉[辅讲],郭世毅[主讲],宋扬[主讲],王璐[主讲]/采302，10-17周[理论]/星期三/第一节-第二节/吴子扬[主讲],刘晓玉[辅讲],郭世毅[主讲],宋扬[主讲],王璐[主讲]/大成213'
+  };
+  const aiGridRows = [
+    {
+      beginSection: 1, endSection: 2, beginTime: '08:00', endTime: '09:40',
+      dayOfWeek: 3, campusName: '南湖校区', placeName: '大成213',
+      courseCode: 'A1308000022', courseName: '人工智能导论', courseSerialNo: 'A117877',
+      teachClassId: 'A117877', credit: '2.0',
+      titleWeekTeacherClassroomDetail: ['10-17周 郭世毅,宋扬,王璐,吴子扬,刘晓玉 南湖校区 大成213'],
+      weeksAndTeachers: '10-17周[理论]/郭世毅[主讲],宋扬[主讲],王璐[主讲],吴子扬[主讲],刘晓玉[辅讲]'
+    },
+    {
+      beginSection: 5, endSection: 6, beginTime: '14:00', endTime: '15:40',
+      dayOfWeek: 5, campusName: '南湖校区', placeName: '采302',
+      courseCode: 'A1308000022', courseName: '人工智能导论', courseSerialNo: 'A117877',
+      teachClassId: 'A117877', credit: '2.0',
+      titleWeekTeacherClassroomDetail: ['10-17周 郭世毅,宋扬,王璐,吴子扬,刘晓玉 南湖校区 采302'],
+      weeksAndTeachers: '10-17周[理论]/郭世毅[主讲],宋扬[主讲],王璐[主讲],吴子扬[主讲],刘晓玉[辅讲]'
+    }
+  ];
+  const aiMergedPersonal = t.mergePersonalCourseSources([aiListRow], aiGridRows);
+  assert.strictEqual(aiMergedPersonal.courses.length, 1);
+  assert.strictEqual(aiMergedPersonal.courses[0].code, 'A117877');
+  assert.strictEqual(aiMergedPersonal.courses[0].catalogCode, 'A1308000022');
+  assert.strictEqual(aiMergedPersonal.courses[0].teachingClassId, 'A117877');
+  assert.strictEqual(aiMergedPersonal.scheduleDetail.length, 2);
+  assert.deepStrictEqual(aiMergedPersonal.scheduleDetail.map((row) => [row.weekday, row.section, row.location, row.code]), [
+    ['星期三', '第1-2节', '大成213', 'A117877'],
+    ['星期五', '第5-6节', '采302', 'A117877']
+  ]);
+
+  const aiReconciled = t.reconcileScheduleSources(
+    null,
+    { status: 'fulfilled', value: { datas: [aiListRow] } },
+    { status: 'fulfilled', value: { datas: { getMyScheduleDetail: { arrangedList: aiGridRows } } } },
+    '2026-12-08T10:00:00.000Z'
+  );
+  assert.strictEqual(aiReconciled.courses.length, 1);
+  assert.strictEqual(aiReconciled.scheduleDetail.length, 2);
+  assert.strictEqual(aiReconciled.courses[0].code, 'A117877');
+  assert.strictEqual(aiReconciled.courses[0].catalogCode, 'A1308000022');
+  assert.strictEqual(aiReconciled.courses[0].teachingClassId, 'A117877');
+  assert.ok(aiReconciled.scheduleDetail[0].time.includes('08:00-09:40'));
+  assert.ok(aiReconciled.scheduleDetail[1].time.includes('14:00-15:40'));
+
+  // Non-contiguous subset teachers merge cleanly, while disjoint teachers still conflict.
+  assert.strictEqual(t.courseTeachersConflict('郭世毅,王璐', '郭世毅,宋扬,王璐,吴子扬,刘晓玉'), false);
+  assert.strictEqual(t.courseTeachersConflict('张三', '李四'), true);
+  const subsetTeacherMerged = t.mergePersonalCourseSources([
+    { ...aiListRow, classDateAndPlace: '10-17周[理论]/星期三/第一节-第二节/郭世毅[主讲],王璐[主讲]/大成213' }
+  ], [aiGridRows[0]]);
+  assert.strictEqual(subsetTeacherMerged.scheduleDetail.length, 1);
+  const disjointTeacherMerged = t.mergePersonalCourseSources([
+    { courseName: '同课异师', courseNo: 'DIS-1', weeks: '1-8周', weekday: '星期一', section: '第1-2节', teacher: '张三', location: '教101' }
+  ], [
+    { courseName: '同课异师', courseNo: 'DIS-1', weeks: '1-8周', weekday: '星期一', section: '第1-2节', teacher: '李四', location: '教101' }
+  ]);
+  assert.strictEqual(disjointTeacherMerged.scheduleDetail.length, 2);
+
   // GPA rules that existed before the audit are preserved.
   const gpa = t.calculateAverageGpa([
     { KCM: '必修课', KCH: 'A1', XF: '2', JD: '4.0', XSZCJ: '90', KCXZDM_DISPLAY: '必修' },
@@ -1803,6 +2132,213 @@ const t = global.__auditTest;
   const selfOnly = t.localScheduleItemToCourseRow(localCourse);
   assert.strictEqual(t.findLocalScheduleConflicts(localCourse).length, 0);
   assert.strictEqual(t.compareScheduleItemsOverlap(selfOnly, selfOnly).status, 'confirmed');
+
+  // Homeapp schedule grid endpoint fallback, arrangedList isolation, and empty/mixed guards.
+  const homeappGridRow = {
+    courseName: '计算机组成原理',
+    courseCode: 'A1308000099',
+    teachClassId: 'T99001',
+    credit: '3.5',
+    campusName: '浑南校区',
+    placeName: '一舍101',
+    weeksAndTeachers: '1-16周[理论]/张老师',
+    dayOfWeek: 2,
+    beginSection: 3,
+    endSection: 4,
+    beginTime: '10:00',
+    endTime: '11:40',
+    titleDetail: ['1-16周 星期二 第3-4节 张老师 浑南校区 一舍101']
+  };
+  const homeappNotArranged = [
+    { courseName: '毕业设计（一）', courseCode: 'P001' },
+    { courseName: '认识实习', courseCode: 'P002' },
+    { courseName: '生产实习', courseCode: 'P003' }
+  ];
+  const homeappGridPayload = {
+    code: '0',
+    datas: {
+      arrangedList: [homeappGridRow],
+      notArrangeList: homeappNotArranged,
+      practiceList: []
+    }
+  };
+  assert.strictEqual(t.findArrangedScheduleList(homeappGridPayload).length, 1);
+  const homeappInspected = t.inspectScheduleResponse({ status: 'fulfilled', value: homeappGridPayload }, 'grid');
+  assert.strictEqual(homeappInspected.ok, true);
+  assert.strictEqual(homeappInspected.rows.length, 1);
+  assert.strictEqual(homeappInspected.rows[0].courseName, '计算机组成原理');
+
+  const homeappReconciled = t.reconcileScheduleSources(
+    null,
+    { status: 'fulfilled', value: { datas: [{ courseName: '计算机组成原理', courseNo: 'A1308000099' }] } },
+    { status: 'fulfilled', value: homeappGridPayload },
+    '2026-12-13T10:00:00.000Z'
+  );
+  assert.strictEqual(homeappReconciled.scheduleSources.grid.status, 'fresh');
+  assert.strictEqual(homeappReconciled.scheduleDetail.length, 1);
+  assert.strictEqual(homeappReconciled.scheduleDetail[0].weekday, '星期二');
+  assert.strictEqual(homeappReconciled.scheduleDetail[0].section, '第3-4节');
+  assert.strictEqual(homeappReconciled.scheduleDetail[0].location, '一舍101');
+  assert.strictEqual(homeappReconciled.scheduleDetail[0].campus, '浑南校区');
+  assert.ok(homeappReconciled.scheduleDetail[0].time.includes('10:00-11:40'));
+
+  const homeappEmptyGrid = t.inspectScheduleResponse({
+    status: 'fulfilled',
+    value: { code: '0', datas: { arrangedList: [], notArrangeList: homeappNotArranged, practiceList: [] } }
+  }, 'grid');
+  assert.deepStrictEqual(homeappEmptyGrid, { ok: true, rows: [], explicitEmpty: false });
+
+  const mixedArrangedGrid = t.inspectScheduleResponse({
+    status: 'fulfilled',
+    value: { code: '0', datas: { arrangedList: [homeappGridRow, { courseName: '无节次实践课', courseCode: 'P004' }] } }
+  }, 'grid');
+  assert.strictEqual(mixedArrangedGrid.ok, true);
+  assert.strictEqual(mixedArrangedGrid.rows.length, 1);
+
+  const allInvalidGrid = t.inspectScheduleResponse({
+    status: 'fulfilled',
+    value: { code: '0', datas: { arrangedList: [{ courseName: '无排课字段课程', courseCode: 'P005' }] } }
+  }, 'grid');
+  assert.deepStrictEqual(allInvalidGrid, { ok: false, error: '网格格式无法识别' });
+
+  const calledUrls = [];
+  t.setRequestJson(async (url) => {
+    calledUrls.push(String(url));
+    if (String(url).includes('/homeapp/api/home/student/getMyScheduleDetail.do')) {
+      return homeappGridPayload;
+    }
+    throw new Error('should not hit kbapp when homeapp GET succeeds');
+  });
+  const fromHomeGet = await t.postNativeScheduleDetail('2026-2027-1');
+  assert.strictEqual(fromHomeGet, homeappGridPayload);
+  assert.strictEqual(calledUrls.length, 1);
+  assert.ok(calledUrls[0].includes('/homeapp/api/home/student/getMyScheduleDetail.do'));
+
+  const postCalls = [];
+  t.setRequestJson(async (url, opts = {}) => {
+    postCalls.push({ url: String(url), method: opts.method || 'GET' });
+    if (String(url).includes('/homeapp/api/home/student/getMyScheduleDetail.do') && (opts.method || 'GET') === 'GET') {
+      throw new Error('GET disabled');
+    }
+    if (String(url).includes('/homeapp/api/home/student/getMyScheduleDetail.do') && opts.method === 'POST') {
+      return homeappGridPayload;
+    }
+    throw new Error('unexpected kbapp fallback');
+  });
+  const fromHomePost = await t.postNativeScheduleDetail('2026-2027-1');
+  assert.strictEqual(fromHomePost, homeappGridPayload);
+  assert.deepStrictEqual(postCalls.map((item) => item.method), ['GET', 'POST']);
+
+  const emptyHomePayload = { code: '0', datas: { arrangedList: [], notArrangeList: homeappNotArranged, practiceList: [] } };
+  t.setRequestJson(async (url) => {
+    if (String(url).includes('/homeapp/api/home/student/getMyScheduleDetail.do')) {
+      return emptyHomePayload;
+    }
+    throw new Error('HTTP 403');
+  });
+  const emptyPreserved = await t.postNativeScheduleDetail('2026-2027-1');
+  assert.strictEqual(emptyPreserved, emptyHomePayload);
+
+  const fallbackCalls = [];
+  const kbPayload = { datas: { getMyScheduleDetail: { arrangedList: [homeappGridRow] } } };
+  t.setRequestJson(async (url) => {
+    fallbackCalls.push(String(url));
+    if (String(url).includes('/homeapp/')) throw new Error('homeapp unavailable');
+    if (String(url).includes('/kbapp/api/wdkbcx/getMyScheduleDetail.do')) return kbPayload;
+    throw new Error('HTTP 403');
+  });
+  const fromKbFallback = await t.postNativeScheduleDetail('2026-2027-1');
+  assert.strictEqual(fromKbFallback, kbPayload);
+  assert.ok(fallbackCalls.some((url) => url.includes('/kbapp/api/wdkbcx/getMyScheduleDetail.do')));
+  t.resetRequestJson();
+
+  // Automatic silent switch from empty-permission "本科生" role to "学生" role.
+  const emptyUndergradCurrentUser = {
+    code: '0',
+    datas: {
+      userGroups: [
+        { roleId: '9841485e4e7c43d1a0a9309740eb177f', roleName: '学生', rzlbdm: '90001', currentRole: null, redirectUrl: null, appLists: [] },
+        { roleId: '6f1f1cfda1394fcc97c45d6362d44e39', roleName: '本科生', rzlbdm: '90001', currentRole: true, redirectUrl: null, appLists: [] }
+      ]
+    }
+  };
+  assert.deepStrictEqual(t.preferredAcademicStudentRole(emptyUndergradCurrentUser), {
+    fromRoleId: '6f1f1cfda1394fcc97c45d6362d44e39',
+    fromRoleName: '本科生',
+    toRoleId: '9841485e4e7c43d1a0a9309740eb177f',
+    toRoleName: '学生'
+  });
+  assert.strictEqual(t.preferredAcademicStudentRole({
+    datas: {
+      userGroups: [
+        { roleId: '9841485e4e7c43d1a0a9309740eb177f', roleName: '学生', currentRole: true, appLists: [] },
+        { roleId: '6f1f1cfda1394fcc97c45d6362d44e39', roleName: '本科生', currentRole: null, appLists: [] }
+      ]
+    }
+  }), null);
+  assert.strictEqual(t.preferredAcademicStudentRole({
+    datas: {
+      userGroups: [
+        { roleId: '9841485e4e7c43d1a0a9309740eb177f', roleName: '学生', currentRole: null, appLists: [] },
+        { roleId: '6f1f1cfda1394fcc97c45d6362d44e39', roleName: '本科生', currentRole: true, appLists: [{ appName: '我的课表' }] }
+      ]
+    }
+  }), null);
+  assert.strictEqual(t.preferredAcademicStudentRole({
+    datas: {
+      userGroups: [
+        { roleId: '9841485e4e7c43d1a0a9309740eb177f', roleName: '学生', currentRole: null, redirectUrl: 'https://other.neu.edu.cn/', appLists: [] },
+        { roleId: '6f1f1cfda1394fcc97c45d6362d44e39', roleName: '本科生', currentRole: true, appLists: [] }
+      ]
+    }
+  }), null);
+  assert.strictEqual(t.preferredAcademicStudentRole({
+    datas: {
+      userGroups: [
+        { roleId: '6f1f1cfda1394fcc97c45d6362d44e39', roleName: '本科生', currentRole: true, appLists: [] }
+      ]
+    }
+  }), null);
+
+  const roleSwitchRequests = [];
+  t.resetAcademicStudentRoleCheck();
+  t.setRequestJson(async (url, opts = {}) => {
+    roleSwitchRequests.push({ url: String(url), method: opts.method || 'GET', body: opts.body || null });
+    if (String(url).includes('/homeapp/api/home/changeAppRole.do')) {
+      return { code: '0', datas: {} };
+    }
+    if (String(url).includes('/homeapp/api/home/currentUser.do')) {
+      return emptyUndergradCurrentUser;
+    }
+    throw new Error('unexpected URL in role switch test');
+  });
+  const switched = await t.ensureAcademicStudentRole(emptyUndergradCurrentUser, { force: true });
+  assert.strictEqual(switched.ok, true);
+  assert.strictEqual(switched.switched, true);
+  assert.strictEqual(switched.toRoleId, '9841485e4e7c43d1a0a9309740eb177f');
+  assert.strictEqual(roleSwitchRequests.length, 1);
+  assert.ok(roleSwitchRequests[0].url.includes('/homeapp/api/home/changeAppRole.do'));
+  assert.strictEqual(roleSwitchRequests[0].method, 'POST');
+  assert.deepStrictEqual(roleSwitchRequests[0].body, { appRole: '9841485e4e7c43d1a0a9309740eb177f' });
+
+  const cachedCheck = await t.ensureAcademicStudentRole();
+  assert.strictEqual(cachedCheck.cached, true);
+  assert.strictEqual(roleSwitchRequests.length, 1, 'confirmed role check must not re-fetch inside cooldown');
+
+  t.resetAcademicStudentRoleCheck();
+  const forcedAfterReset = await t.ensureAcademicStudentRole();
+  assert.strictEqual(forcedAfterReset.switched, true);
+  assert.strictEqual(roleSwitchRequests.length, 3);
+
+  t.setRequestJson(async () => {
+    throw new Error('network error');
+  });
+  t.resetAcademicStudentRoleCheck();
+  const failedGracefully = await t.ensureAcademicStudentRole(emptyUndergradCurrentUser, { force: true });
+  assert.strictEqual(failedGracefully.ok, false);
+  assert.strictEqual(failedGracefully.switched, false);
+  t.resetAcademicStudentRoleCheck();
+  t.resetRequestJson();
 
   // Restore the fixture used by the earlier audit assertions for callers that
   // inspect the state after this test file finishes.

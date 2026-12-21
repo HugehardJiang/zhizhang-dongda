@@ -1,20 +1,21 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <color name="native_background">#F3F4F7</color>
+    <color name="native_background">#FAFAFA</color>
     <color name="native_surface">#FFFFFF</color>
-    <color name="native_surface_subtle">#F2F5F8</color>
-    <color name="native_text_primary">#1C1C1E</color>
-    <color name="native_text_secondary">#5B687D</color>
-    <color name="native_text_tertiary">#7D8797</color>
-    <color name="native_border">#E5E7EB</color>
-    <color name="native_brand">#0066CC</color>
-    <color name="native_brand_text">#0066CC</color>
-    <color name="native_brand_strong">#0066CC</color>
-    <color name="native_error">#B03939</color>
-    <color name="native_error_surface">#FFEEEE</color>
-    <color name="native_warning">#9A6C25</color>
-    <color name="native_warning_surface">#FFF4DB</color>
-    <color name="native_success">#2F7A5C</color>
-    <color name="native_success_surface">#EEF7F2</color>
-    <color name="native_ecode_thumbnail">#EFF4F8</color>
+    <color name="native_surface_subtle">#F4F4F5</color>
+    <color name="native_text_primary">#18181B</color>
+    <color name="native_text_secondary">#71717A</color>
+    <color name="native_text_tertiary">#A1A1AA</color>
+    <color name="native_border">#E4E4E7</color>
+    <color name="native_brand">#18181B</color>
+    <color name="native_brand_text">#18181B</color>
+    <color name="native_brand_strong">#18181B</color>
+    <color name="native_on_brand">#FFFFFF</color>
+    <color name="native_error">#E11D48</color>
+    <color name="native_error_surface">#FFF1F2</color>
+    <color name="native_warning">#D97706</color>
+    <color name="native_warning_surface">#FFFBEB</color>
+    <color name="native_success">#059669</color>
+    <color name="native_success_surface">#ECFDF5</color>
+    <color name="native_ecode_thumbnail">#F4F4F5</color>
 </resources>

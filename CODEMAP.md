@@ -6,8 +6,8 @@
 
 | 端 | 当前版本写在哪 | 本稿核对值 |
 | --- | --- | --- |
-| Chrome MV3 插件 | `manifest.json` 的 `version` | `0.3.134` |
-| Android 应用 | `android/app/build.gradle.kts` 的 `versionName` / `versionCode` | `0.1.115` / `115` |
+| Chrome MV3 插件 | `manifest.json` 的 `version` | `0.3.149` |
+| Android 应用 | `android/app/build.gradle.kts` 的 `versionName` / `versionCode` | `0.1.130` / `130` |
 
 `README.md`、`android/README.md` 里的版本说明可能滞后，以 `manifest.json` 和 `build.gradle.kts` 为准。
 
@@ -62,6 +62,8 @@ dashboard.html  +  dashboard.css  +  dashboard.js     ← 几乎全部业务在�
 ├── vendor/                 ← html2canvas、jsPDF（培养方案 PDF / 部分导出）
 ├── tests/
 │   ├── audit_smoke.js      ← 映射、GPA、学期、本地课表、PDF 模型等
+│   ├── kokonut_design_test.js ← KokonutUI Zinc token 与零旧蓝残留静态回归测试
+│   ├── kokonut_motion_test.js ← 16 项 KokonutUI 交互动效与主题同步回归测试
 │   ├── mobile_shell_smoke.js ← Android 校园码头 + 弹窗手势
 │   └── ui_workflows_test.js ← 查询学期、课程配色、考试、绩点、详情与设置
 └── android/                ← 独立 Gradle 工程
@@ -140,6 +142,7 @@ openPortal / openWebVpnUrl
 setEcodePanelHidden
 get/setLoginMethod
 get/setToastNotificationsEnabled
+get/setThemeMode
 get/setCurrentTermSettings
 get/setCampusSetting
 getLoginError / getLoginDiagnostics / copyLoginDiagnostics
@@ -198,6 +201,7 @@ saveImage / saveCsv
 | `zhizhang.currentTerm.v1` | 全局当前学期（自动/手动） |
 | `zhizhang.campus.v1` | 南湖 `nanhu` / 浑南 `hunnan` |
 | `zhizhang.toastNotifications` | 是否显示一般 Toast |
+| `zhizhang.themeMode.v1` | 手动主题模式（`system`/`light`/`dark`） |
 | `zhizhang.firstWeekStart` | 第一周周日 |
 | `zhizhang.loginMethod` | 桌面默认登录标签 |
 | `zhizhang.scoreReminder.v1.*` | 新成绩指纹基线 |
@@ -368,3 +372,15 @@ Chrome：`chrome://extensions/` → 开发者模式 → 加载本仓库根目录
 0.3.134 / Android 0.1.115 修复启动图标边缘的尖角，保留蓝色袋鼠图案。图标资源位于 `android/app/src/main/res/`，自适应图标与旧版兼容图标的边界应分别验证；本轮图标验证与构建状态见 `UI_OPTIMIZATION_PLAN.md`。
 
 底栏 `lostpointercapture` 只接受 `event.target === nav` 且导航已无捕获的同一指针；按钮→导航的隐式捕获转移不能取消拖动。Touch 用 pointerup/pointercancel 判断接触结束，不用鼠标 buttons。课表 `.personal-schedule-viewport.is-switching` 的裁切边界不向外扩展。
+
+### KokonutUI 设计语言全面重构与 16 项交互升级（0.3.142 / Android 0.1.123）
+
+`dashboard.css`、`dashboard.html`、`dashboard.js` 与 Android 原生外壳（`colors.xml` / `values-night/colors.xml` / `MainActivity.java`）统一迁移至 KokonutUI Zinc 浅色（`#FAFAFA`/`#FFFFFF`）与深色（`#09090B`/`#18181B`）体系，移除旧版蓝色环境光与残留蓝色十六进制色值；主按钮采用反色单色高对比设计（浅色 `#18181B`、深色 `#FAFAFA` 配 `#09090B` 文字），并配套 `.kokonut-segmented`（`--seg-offset` / `--seg-width`）滑动胶囊切换器、`.sheet-handle` 底部抽屉、`.kokonut-tray` 双层托盘以及仅在显式路由/筛选切换时触发的 GPU `.kokonut-stagger` 入场动画，同时保持 `126px` 持续连接状态卡、E 码通 `112px` 玻璃背板及所有手势/无障碍不变量。
+
+在 `0.3.142` / Android `0.1.123` 中进一步落地全部 16 项 KokonutUI 交互与动效原语：`SmoothDrawer` 移动端底部拖拽关闭、`Smooth <details>` 平滑折叠、`MorphicNavbar` 桌面侧栏滑动指示条与磁吸底板、`StatusIsland` 加载环与刷新对勾变形、`PromiseToast` 进度条/滑动关闭与环形 `Undo` 胶囊、`SwitchButton` 浅/深/系统切换与 View Transitions 圆形扩散动画（同步原生 `AndroidApi.setThemeMode` 状态栏/导航栏着墨）、`ActionSearchBar`（`Ctrl+K`/`⌘K`）全局搜索面板、慕课完成划线与粒子喷射、`BellButton` 与总览 `NotificationStack` 堆叠通知、`.rolling-number` 数字滚筒/五段 GPA 分布条/`SplitFlapText` 倒计时、个人课表 1–20 周 `UptimeCard` 波形条/周次步进器/`MorphPopover`、总览实时课程进度条、`HoldButton`/`SaveButton` 状态变形、`.empty-card-stacked` 叠卡空态、培养计划 `AppleActivityCard` 同心三环 SVG 以及搜索框清除与表格行指示条；由 `tests/kokonut_motion_test.js` 覆盖回归。
+
+### 移动端壳层与 KokonutUI 视觉细节精修（0.3.143 / Android 0.1.124）
+
+- **窄屏顶栏与设置主题**：`<900px` 隐藏 `#commandSearchButton`、`#themeSwitchButton` 及无未读 `#bellButton:not(.has-unread)`，移除 `.theme-switch-btn[data-theme-mode="system"]::after` 橙点；`.toolbar-title-group h1` 与 `.android-shell .toolbar-title-group h1` 保持 `overflow: visible; text-overflow: clip` 不截断，`.toolbar-term` 收紧至 `max-width: 108px`（`<=380px` 为 `100px`）；「更多 / 设置」顶部新增常驻 `.settings-theme-card`，且 `.kokonut-segmented` 仅在 `[data-seg-animate="1"]` 时启用滑块过渡以消除初始挂载残影。
+- **课表工具锁定第一行与波形条**：删除 `.schedule-tools[open]` 跨行规则，锁定在 `grid-column: 2; grid-row: 1`，`.schedule-tools-body` 通过 `margin-left: var(--schedule-tools-offset, 0px)` 与 `--schedule-tools-width` 满宽展开且 Panel 按钮统一 `button-ghost`；`.schedule-uptime-wave` 压缩为 `44px` 高、`6px` 细柱 `.uptime-bar`；`.daily-day-badge` 恢复 Neutral Zinc 胶囊并去除 `.daily-day-header .tag::before` 孤立圆点，`.course-records-details > summary` 搭配 `.details-count-pill` 保持 360px 单行。
+- **成绩分布条、总览待办与 WebView 触控**：成绩 `< 2` 门时不渲染 `.gpa-dist-card`，多门时 `.gpa-dist-bar` 采用 `8px` 无边框扁平条并重置 `<button class="gpa-dist-seg">` 默认外观；计数 `.score-count-badge` 移入 `.score-query-heading` 右侧；总览 `.notification-stack-card` 改版为 `.notif-source-tag` + `.notif-time-pill` + `.notif-chevron`（单项直达、空课日省略重复空时间线）；全局强制 `-webkit-tap-highlight-color: transparent !important;` 与 `:focus:not(:focus-visible)` 消蓝，移动端 `.page-wrap` 底部留白增至 `116px + env(safe-area-inset-bottom)`。

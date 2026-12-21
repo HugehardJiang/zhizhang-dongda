@@ -106,6 +106,7 @@ assert.equal(t.compactTermName('2026-2027-2'), '26–27 ②');
 assert.equal(t.compactTermName('2026-2027 秋季'), '26–27 秋');
 assert.equal(t.compactTermName('自定义学期'), '自定义学期');
 assert.ok(t.scheduleDensityControls().includes('清晰大字'));
+assert.ok(t.scheduleDensityControls().includes('data-density="overview" aria-pressed="true"'));
 assert.ok(t.personalScheduleActions().includes('<details class="schedule-tools">'));
 assert.ok(!t.personalScheduleActions().includes('schedule-export-action-row'));
 assert.ok(t.scheduleExportActions('personal').startsWith('<div class="button-row schedule-export-action-row">'));

@@ -143,6 +143,18 @@ assert.match(source, /saveBuiltInCredentials\(pendingBuiltInUsername, pendingBui
 // Credentials and challenge values must not be added to diagnostic output.
 assert.match(source, /不保存密码、验证码、Cookie/);
 assert.match(source, /sanitizeDiagnosticText/);
-assert.doesNotMatch(source, /recordLoginDiagnostic\([^;]*(pendingBuiltInPassword|builtInCodeInput)/s);
+assert.doesNotMatch(source, /recordLoginDiagnostic\([^;]*(pendingBuiltInPassword|builtInCodeInput|pendingBuiltInUsername|smsCode|ckLc|ckVl|CASTGC)/s);
+
+// Background auto-login reliability improvements: full-9 check renewal, stale session cleanup,
+// transient commit retry, default QR tab password switching, already-verified fast completion,
+// cooldown self-healing, and manual refresh probe reset.
+assert.match(source, /clearStaleAcademicSessionCookies\(nativeCookieSink\(\)\)/);
+assert.match(source, /OFFICIAL_COMMIT_RETRY_DELAY_MS/);
+assert.match(source, /BACKGROUND_LOGIN_RETRY_COOLDOWN_MS/);
+assert.match(source, /awaitingPasswordTab/);
+assert.match(source, /finishBuiltInLoginSuccess\(operationId, !isForEcode\)/);
+assert.match(source, /"manual-refresh"\.equals\(normalized\)/);
+const tier1CheckSection = source.match(/AcademicHttpHelper\.FastAuthResult checkRes = fastAuthClient\.renewSession\(savedTicket\);[\s\S]*?verifyOfficialSessionBootstrap/);
+assert.ok(tier1CheckSection && /true\s*\);/.test(tier1CheckSection[0]), "Tier-1 background check renewal should write full 9 cookies");
 
 console.log("android login smoke tests: PASS");

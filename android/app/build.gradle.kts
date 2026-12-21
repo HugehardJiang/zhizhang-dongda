@@ -10,8 +10,8 @@ android {
         applicationId = "cn.neu.zhizhangdongda"
         minSdk = 24
         targetSdk = 35
-        versionCode = 115
-        versionName = "0.1.115"
+        versionCode = 134
+        versionName = "0.1.134"
         testInstrumentationRunner = "cn.neu.zhizhangdongda.CacheStoreInstrumentation"
     }
 
@@ -34,9 +34,16 @@ android {
         targetCompatibility = JavaVersion.VERSION_17
     }
 
+    val hasPrivateLogin = !project.hasProperty("publicOnly") && file("src/privateLogin/java").exists()
+
     sourceSets {
         getByName("main") {
             assets.srcDir(layout.buildDirectory.dir("generated/web-assets"))
+            if (hasPrivateLogin) {
+                java.srcDir("src/privateLogin/java")
+            } else {
+                java.srcDir("src/publicFallback/java")
+            }
         }
     }
 

@@ -30,10 +30,14 @@ import android.content.res.ColorStateList;
 import android.view.inputmethod.EditorInfo;
 import android.widget.ProgressBar;
 import android.media.MediaScannerConnection;
+import android.hardware.display.DisplayManager;
 import android.net.Uri;
 import android.os.Build;
+import android.os.CountDownTimer;
 import android.os.Environment;
 import android.os.Bundle;
+import android.os.Handler;
+import android.os.Looper;
 import android.provider.MediaStore;
 import android.security.keystore.KeyGenParameterSpec;
 import android.security.keystore.KeyProperties;
@@ -52,6 +56,9 @@ import android.view.animation.AccelerateDecelerateInterpolator;
 import android.view.animation.PathInterpolator;
 import android.webkit.CookieManager;
 import android.webkit.WebChromeClient;
+import android.webkit.WebResourceError;
+import android.webkit.WebResourceRequest;
+import android.webkit.WebResourceResponse;
 import android.webkit.WebSettings;
 import android.webkit.WebView;
 import android.webkit.WebViewClient;
@@ -70,7 +77,9 @@ import android.widget.Toast;
 import org.json.JSONObject;
 import org.json.JSONTokener;
 
+import java.io.BufferedOutputStream;
 import java.io.BufferedReader;
+import java.io.ByteArrayInputStream;
 import java.io.File;
 import java.io.FileOutputStream;
 import java.io.IOException;
@@ -78,6 +87,7 @@ import java.io.InputStream;
 import java.io.InputStreamReader;
 import java.io.OutputStream;
 import java.net.HttpURLConnection;
+import java.net.InetAddress;
 import java.net.URL;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
@@ -88,11 +98,21 @@ import java.text.SimpleDateFormat;
 import java.util.ArrayDeque;
 import java.util.Date;
 import java.util.Iterator;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
-import java.util.concurrent.ExecutorService;
-import java.util.concurrent.Executors;
+import java.util.UUID;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.LinkedBlockingQueue;
+import java.util.concurrent.ThreadFactory;
+import java.util.concurrent.ThreadPoolExecutor;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.regex.Pattern;
+import java.util.zip.GZIPInputStream;
+import java.util.zip.InflaterInputStream;
 
 import javax.crypto.Cipher;
 import javax.crypto.KeyGenerator;
@@ -130,7 +150,23 @@ public class MainActivity extends Activity {
     private static final String ECODE_URL = "https://webvpn.neu.edu.cn/https/62304135386136393339346365373340b5e2ab3b8f8b48d8e7566e77934bd689/ecode/";
     private static final String ECODE_TARGET_TOKEN = "62304135386136393339346365373340b5e2ab3b8f8b48d8e7566e77934bd689";
     private static final String WEBVPN_ECODE_URL = ECODE_URL;
-    private static final String DASHBOARD_URL = "file:///android_asset/dashboard.html?v=0.1.115";
+    private static final String DASHBOARD_URL = "file:///android_asset/dashboard.html?v=0.1.125";
+    private static final String MOOC_ORIGIN = "https://www.icourse163.org";
+    private static final String MOOC_HOME_URL = "https://www.icourse163.org/home.htm";
+    private static final String MOOC_LOGIN_URL = "https://www.icourse163.org/member/login.htm";
+    private static final String MOOC_DESKTOP_USER_AGENT = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36";
+    private static final String MOOC_CREDENTIALS_KEY = "mooc_built_in_credentials";
+    private static final String MOOC_AUTO_LOGIN_KEY = "mooc_auto_login_enabled";
+    private static final String MOOC_CACHE_KEY = "mooc_cache_v1";
+    private static final int MOOC_CACHE_MAX_BYTES = 2 * 1024 * 1024;
+    private static final java.util.Set<String> MOOC_READ_ONLY_PATHS = new java.util.HashSet<>(java.util.Arrays.asList(
+            "/home.htm",
+            "/web/j/memberBean.getUserInfoWithCreate.rpc",
+            "/web/j/learnerCourseRpcBean.getMyLearnedCoursePanelList.rpc",
+            "/web/j/courseBean.getLastLearnedMocTermDto.rpc",
+            "/web/j/mocQuizRpcBean.getOpenQuizInfo.rpc",
+            "/web/j/mocQuizRpcBean.getOpenHomeworkInfo.rpc"
+    ));
     private static final String WECHAT_PACKAGE = "com.tencent.mm";
     private static final String ECODE_LAYOUT_SCRIPT = """
             (function () {
@@ -409,6 +445,10 @@ public class MainActivity extends Activity {
     private static final String TOAST_NOTIFICATIONS_ENABLED = "toast_notifications_enabled";
     private static final String CURRENT_TERM_SETTINGS = "current_term_settings_v1";
     private static final String CAMPUS_SETTING = "campus_setting_v1";
+    private static final String THEME_MODE_PREF_KEY = "dashboard_theme_mode_v1";
+    private static final String THEME_MODE_SYSTEM = "system";
+    private static final String THEME_MODE_LIGHT = "light";
+    private static final String THEME_MODE_DARK = "dark";
     private static final String BUILT_IN_CREDENTIALS = "built_in_credentials";
     private static final String LAST_ACADEMIC_LOGIN_ERROR = "last_academic_login_error";
     private static final String LAST_LOGIN_DIAGNOSTICS = "last_login_diagnostics";
@@ -455,6 +495,8 @@ public class MainActivity extends Activity {
     private static final int ACADEMIC_PROBE_TOTAL_BUDGET_MS = 5000;
     private static final long ACADEMIC_PROBE_COOLDOWN_MS = 8000L;
     private static final long FOREGROUND_PROBE_INTERVAL_MS = 10000L;
+    private static final long BACKGROUND_LOGIN_RETRY_COOLDOWN_MS = 45000L;
+    private static final long OFFICIAL_COMMIT_RETRY_DELAY_MS = 800L;
     private static final int NETWORK_FAILURES_BEFORE_PROBE = 2;
     private static final int ACADEMIC_ECODE_REDIRECT_MAX = 2;
     private static final int ACADEMIC_CAS_TICKET_BOUNCE_MAX = 2;
@@ -615,13 +657,68 @@ public class MainActivity extends Activity {
             })();
             """;
 
-    private final ExecutorService networkExecutor = Executors.newCachedThreadPool();
+    private static final char[] HEX_DIGITS = "0123456789abcdef".toCharArray();
+    private static final Pattern WHITESPACE_PATTERN = Pattern.compile("\\s+");
+    private static final Pattern AUTH_INVALID_TEXT_PATTERN = Pattern.compile(
+            "(?s).*(登录失效|请先登录|未登录|登录过期|会话(?:已)?(?:失效|过期)|统一身份认证|unauthori[sz]ed|authentication required|session expired|login required).*"
+    );
+    private static final ThreadFactory NETWORK_THREAD_FACTORY = new ThreadFactory() {
+        private final AtomicInteger seq = new AtomicInteger(1);
+        @Override public Thread newThread(Runnable runnable) {
+            Thread thread = new Thread(runnable, "ZhizhangNet-" + seq.getAndIncrement());
+            thread.setDaemon(true);
+            return thread;
+        }
+    };
+    private final ThreadPoolExecutor networkExecutor = createNetworkExecutor();
+    private static ThreadPoolExecutor createNetworkExecutor() {
+        ThreadPoolExecutor executor = new ThreadPoolExecutor(
+                4, 16, 30L, TimeUnit.SECONDS,
+                new LinkedBlockingQueue<>(128), NETWORK_THREAD_FACTORY,
+                new ThreadPoolExecutor.CallerRunsPolicy()
+        );
+        executor.allowCoreThreadTimeOut(true);
+        return executor;
+    }
     private final CookieManager cookieManager = CookieManager.getInstance();
+    private final Object credentialsCacheLock = new Object();
+    private final Object localScheduleCacheLock = new Object();
+    private volatile LoginCredentials cachedBuiltInCredentials;
+    private volatile boolean cachedToastNotificationsEnabled;
+    private volatile String cachedCurrentTermSettings = "";
+    private volatile String cachedCampusSetting = "";
+    private volatile String cachedThemeMode = THEME_MODE_SYSTEM;
+    private volatile String cachedLoginMethod = LOGIN_METHOD_BUILT_IN;
+    private volatile float displayDensity = 1f;
+    private String cachedLocalScheduleKey = "";
+    private String cachedLocalSchedulePayload = "";
+    private volatile boolean cookieFlushScheduled;
+    private boolean portalUiInitialized;
+    private boolean ecodeInitialLoadStarted;
 
     private FrameLayout root;
     private BackgroundLoginWebView portalWebView;
     private WebView ecodeWebView;
     private WebView dashboardWebView;
+    private FrameLayout moocPanel;
+    private BackgroundLoginWebView moocWebView;
+    private LinearLayout moocQuickFillBar;
+    private boolean moocAutoLoginInProgress;
+    private boolean moocViewerVisible;
+    private boolean moocAutoLoginBackground;
+    private volatile boolean moocAutoLoginPendingFill;
+    private volatile String moocAutofillNonce = "";
+    private volatile String moocReportNonce = "";
+    private volatile boolean moocAutofillIsPhone;
+    private int moocRedirectRecoveryCount;
+    private long moocAutoLoginSequence;
+    private long activeMoocLoginOpId;
+    private Runnable moocLoginTimeoutRunnable;
+    private Runnable moocSessionPollRunnable;
+    private final Handler moocMainHandler = new Handler(Looper.getMainLooper());
+    private volatile LoginCredentials cachedMoocCredentials;
+    private final Object moocCredentialsLock = new Object();
+    private final Object moocCacheLock = new Object();
     private LinearLayout loginMethodBar;
     private View loginHeaderBackdrop;
     private FrameLayout builtInLoginPanel;
@@ -643,8 +740,11 @@ public class MainActivity extends Activity {
     private FrameLayout dashboardHome;
     private FrameLayout ecodePanel;
     private FrameLayout ecodeCollapsedCard;
+    private FrameLayout ecodeThumbnailShell;
     private ImageView ecodeThumbnailView;
+    private TextView ecodeTitleView;
     private TextView ecodeCollapsedTimeView;
+    private TextView ecodeArrowView;
     private ProgressBar ecodeLoadingProgress;
     private String ecodeStatusMessage = "正在准备校园码…";
     private boolean ecodeStatusIsError;
@@ -666,9 +766,14 @@ public class MainActivity extends Activity {
     private boolean ecodeSessionReady;
     private boolean ecodePanelHidden = true;
     private boolean dashboardMotionActive;
+    private DisplayManager displayManager;
+    private DisplayManager.DisplayListener displayListener;
+    private int appliedDisplayModeId = 0;
+    private float appliedPreferredRefreshRate = 0f;
     private ValueAnimator ecodeSizeAnimator;
     private ValueAnimator ecodeVisibilityAnimator;
     private final Runnable ecodeProbeRunnable = this::probeEcodeLayout;
+    private final Runnable ecodeDeferredLoadRunnable = this::loadEcodeIfNeeded;
     private volatile int statusBarInsetPx;
     private int systemBarInsetLeft;
     private int systemBarInsetRight;
@@ -704,6 +809,9 @@ public class MainActivity extends Activity {
     private boolean backgroundLoginInProgress;
     private boolean backgroundLoginForEcode;
     private boolean backgroundLoginAttemptedForCurrentFailure;
+    private long lastBackgroundLoginFailureAt;
+    private boolean backgroundLoginFailureRequiresManualAction;
+    private int postLoginVerificationRetries;
     private String pendingAcademicFailureReason = "";
     private String pendingEcodeLoginUrl = "";
     private int builtInLoginInspectionAttempts;
@@ -713,6 +821,9 @@ public class MainActivity extends Activity {
     private boolean builtInLoginSessionProbeInProgress;
     private String pendingBuiltInUsername = "";
     private String pendingBuiltInPassword = "";
+    private AcademicHttpHelper.FastAuthClient fastAuthClient;
+    private volatile boolean builtInOfficialSmsMode;
+    private CountDownTimer officialSmsResendTimer;
     private String lastAcademicLoginError = "";
     private String lastLoginDiagnostics = "";
 
@@ -822,11 +933,18 @@ public class MainActivity extends Activity {
         }
 
         preferences = getSharedPreferences(PREFS, MODE_PRIVATE);
+        displayDensity = Math.max(0.5f, getResources().getDisplayMetrics().density);
         cookieManager.setAcceptCookie(true);
+        ensureFastAuthClient();
         if (!preferences.contains(DEFAULT_LOGIN_METHOD)) {
             preferences.edit().putString(DEFAULT_LOGIN_METHOD, LOGIN_METHOD_BUILT_IN).apply();
         }
         loginMethodForCurrentPortal = readLoginMethodPreference();
+        cachedLoginMethod = loginMethodForCurrentPortal;
+        cachedToastNotificationsEnabled = preferences.getBoolean(TOAST_NOTIFICATIONS_ENABLED, false);
+        cachedCurrentTermSettings = preferences.getString(CURRENT_TERM_SETTINGS, "");
+        cachedCampusSetting = preferences.getString(CAMPUS_SETTING, "");
+        cachedThemeMode = normalizeThemeMode(preferences.getString(THEME_MODE_PREF_KEY, THEME_MODE_SYSTEM));
         lastAcademicLoginError = preferences.getString(LAST_ACADEMIC_LOGIN_ERROR, "");
         dashboardAcademicLoginStatus = lastAcademicLoginError.isEmpty() ? "" : "failed";
         lastLoginDiagnostics = preferences.getString(LAST_LOGIN_DIAGNOSTICS, "");
@@ -834,15 +952,15 @@ public class MainActivity extends Activity {
         savedQrImagePath = preferences.getString(SAVED_QR_IMAGE_PATH, "");
         restoreAccessNetworkPreference();
         startAccessNetworkResolve();
+        warmStartupCaches();
 
         root = new FrameLayout(this);
         root.setBackgroundColor(getColor(R.color.native_background));
 
-        portalWebView = createPortalWebView();
-        portalWebView.addJavascriptInterface(new LoginBridge(), "AndroidLoginBridge");
-        ecodeWebView = createWebView(false);
+        // Cold-start fast path: create only dashboardWebView and the lightweight
+        // collapsed ecodePanel shell upfront. portalWebView, login UI, and
+        // ecodeWebView are initialized lazily when needed or after first paint.
         dashboardWebView = createWebView(true);
-        root.addView(portalWebView, fullScreenParams());
 
         dashboardHome = new FrameLayout(this);
         dashboardHome.setBackgroundColor(getColor(R.color.native_background));
@@ -857,6 +975,63 @@ public class MainActivity extends Activity {
         dashboardHome.addView(ecodePanel, ecodeParams);
         applyEcodePanelVisibility(false);
         root.addView(dashboardHome, fullScreenParams());
+
+        setContentView(root);
+        applySystemBarInsets();
+        applyThemeAppearance();
+        configureHighRefreshRate();
+        registerAdaptiveRefreshListener();
+        boolean hasAcademicSession = preferences.getBoolean(HAS_ACADEMIC_SESSION, false)
+                || (fastAuthClient != null && fastAuthClient.isLoggedIn());
+        if (hasAcademicSession) {
+            // 只根据教务系统登录标记进入查询页。E 码通是否有效由上方独立
+            // 原网页自己判断，不能再阻塞教务成绩、考试和课表查询。
+            showDashboard();
+        } else if (!lastAcademicLoginError.isEmpty()
+                || (LOGIN_METHOD_BUILT_IN.equals(loginMethodForCurrentPortal)
+                && preferences.contains(BUILT_IN_CREDENTIALS))) {
+            // 先显示查询页/缓存，再由 Dashboard 启动握手完成 WebVPN 轻量
+            // 探测。加密凭据存在只表示“可恢复”，不是跳过探测直接提交密码的
+            // 理由；这样 Cookie 仍有效时不会多走一遍统一认证。
+            showDashboard();
+        } else {
+            // 首次默认显示内置登录，同时始终保留学校原网页账密和二维码入口。
+            showPortal();
+        }
+    }
+
+    private void warmStartupCaches() {
+        networkExecutor.execute(() -> {
+            try {
+                loadBuiltInCredentials();
+            } catch (Exception ignored) { /* fallback loads lazily when needed */ }
+            try {
+                String expected = "";
+                LoginCredentials creds = cachedBuiltInCredentials;
+                if (creds != null) expected = creds.username.trim();
+                String profile = expected.isEmpty() ? cacheStore().lastProfile() : cacheProfileForStudent(expected);
+                if (profile != null && !profile.isEmpty()) {
+                    cacheStore().loadWithStudentId(profile);
+                }
+            } catch (Exception ignored) { /* fallback loads lazily in cacheBeginRead */ }
+            try {
+                loadLocalSchedulePayload("");
+            } catch (Exception ignored) { /* fallback loads lazily */ }
+            try {
+                String host = isCampusAccess() ? "jwxt.neu.edu.cn" : "webvpn.neu.edu.cn";
+                InetAddress.getByName(host);
+            } catch (Exception ignored) { /* DNS warm-up best effort */ }
+        });
+    }
+
+    private void ensurePortalUi() {
+        if (portalUiInitialized || root == null) return;
+        portalUiInitialized = true;
+        portalWebView = createPortalWebView();
+        portalWebView.addJavascriptInterface(new LoginBridge(), "AndroidLoginBridge");
+        portalWebView.setVisibility(dashboardVisible ? View.GONE : View.VISIBLE);
+        root.addView(portalWebView, 0, fullScreenParams());
+        applyHighRefreshRateToWebView(portalWebView);
 
         loginHeaderBackdrop = new View(this);
         loginHeaderBackdrop.setBackgroundColor(getColor(R.color.native_background));
@@ -876,10 +1051,15 @@ public class MainActivity extends Activity {
 
         portalActionButton = new LiquidButton();
         portalActionButton.setAllCaps(false);
-        portalActionButton.setTextColor(Color.WHITE);
+        portalActionButton.setStateListAnimator(null);
+        portalActionButton.setTextColor(getColor(R.color.native_on_brand));
         portalActionButton.setTextSize(15);
         portalActionButton.setText("完成教务系统登录，进入执掌东大");
-        portalActionButton.setBackground(roundBackground(getColor(R.color.native_brand_strong), 16));
+        portalActionButton.setBackground(hairlineButtonRipple(
+                getColor(R.color.native_brand_strong),
+                withAlpha(getColor(R.color.native_on_brand), 38),
+                14,
+                false));
         portalActionButton.setOnClickListener(view -> {
             if (builtInInteractiveChallengeVisible && builtInLoginSubmissionPending) {
                 completeBuiltInInteractiveChallenge();
@@ -916,11 +1096,16 @@ public class MainActivity extends Activity {
 
         portalQrActionButton = new LiquidButton();
         portalQrActionButton.setAllCaps(false);
+        portalQrActionButton.setStateListAnimator(null);
         portalQrActionButton.setTextColor(getColor(R.color.native_text_primary));
         portalQrActionButton.setTextSize(14);
         portalQrActionButton.setText("保存二维码并打开微信");
         portalQrActionButton.setContentDescription("保存教务系统登录二维码并打开微信");
-        portalQrActionButton.setBackground(roundBackground(getColor(R.color.native_surface), 16));
+        portalQrActionButton.setBackground(hairlineButtonRipple(
+                getColor(R.color.native_surface),
+                withAlpha(getColor(R.color.native_text_primary), 24),
+                14,
+                true));
         portalQrActionButton.setOnClickListener(view -> saveQrAndOpenWechat());
         portalQrActionButton.setVisibility(View.GONE);
         FrameLayout.LayoutParams qrActionParams = new FrameLayout.LayoutParams(
@@ -933,11 +1118,12 @@ public class MainActivity extends Activity {
 
         interactiveTrustDevicePanel = new FrameLayout(this);
         interactiveTrustDevicePanel.setPadding(dp(8), 0, dp(8), 0);
-        interactiveTrustDevicePanel.setBackground(roundBackground(getColor(R.color.native_surface), 14));
-        interactiveTrustDevicePanel.setElevation(dp(4));
+        interactiveTrustDevicePanel.setBackground(hairlineCardBackground(getColor(R.color.native_surface), 14));
+        interactiveTrustDevicePanel.setElevation(dp(2));
         interactiveTrustDeviceCheck = new CheckBox(this);
         interactiveTrustDeviceCheck.setText("信任此设备（默认已勾选）");
         interactiveTrustDeviceCheck.setTextColor(getColor(R.color.native_text_primary));
+        interactiveTrustDeviceCheck.setButtonTintList(ColorStateList.valueOf(getColor(R.color.native_brand)));
         interactiveTrustDeviceCheck.setTextSize(13);
         interactiveTrustDeviceCheck.setContentDescription("信任此设备，默认已勾选");
         interactiveTrustDeviceCheck.setChecked(true);
@@ -965,25 +1151,38 @@ public class MainActivity extends Activity {
         interactiveTrustParams.setMargins(dp(16), 0, dp(16), dp(82));
         root.addView(interactiveTrustDevicePanel, interactiveTrustParams);
 
-        setContentView(root);
-        applySystemBarInsets();
-        configureHighRefreshRate();
-        boolean hasAcademicSession = preferences.getBoolean(HAS_ACADEMIC_SESSION, false);
-        if (hasAcademicSession) {
-            // 只根据教务系统登录标记进入查询页。E 码通是否有效由上方独立
-            // 原网页自己判断，不能再阻塞教务成绩、考试和课表查询。
-            showDashboard();
-        } else if (!lastAcademicLoginError.isEmpty()
-                || (LOGIN_METHOD_BUILT_IN.equals(loginMethodForCurrentPortal)
-                && loadBuiltInCredentials().isComplete())) {
-            // 先显示查询页/缓存，再由 Dashboard 启动握手完成 WebVPN 轻量
-            // 探测。加密凭据存在只表示“可恢复”，不是跳过探测直接提交密码的
-            // 理由；这样 Cookie 仍有效时不会多走一遍统一认证。
-            showDashboard();
+        if (dashboardVisible) {
+            hidePortalOverlays();
         } else {
-            // 首次默认显示内置登录，同时始终保留学校原网页账密和二维码入口。
-            showPortal();
+            restorePortalOverlayOrder();
         }
+    }
+
+    private WebView ensureEcodeWebView() {
+        if (ecodeWebView != null) return ecodeWebView;
+        ecodeWebView = createWebView(false);
+        ecodeWebView.setBackgroundColor(getColor(R.color.native_background));
+        ecodeWebView.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_YES);
+        ecodeWebView.setAlpha(ecodeExpanded ? 1f : 0f);
+        if (ecodePanel != null) {
+            ecodePanel.addView(ecodeWebView, 0, fullScreenParams());
+        }
+        applyHighRefreshRateToWebView(ecodeWebView);
+        return ecodeWebView;
+    }
+
+    private void loadEcodeIfNeeded() {
+        if (!dashboardLoaded || ecodeInitialLoadStarted) return;
+        ecodeInitialLoadStarted = true;
+        if (dashboardWebView != null) dashboardWebView.removeCallbacks(ecodeDeferredLoadRunnable);
+        ensureEcodeWebView();
+        ecodeWebView.loadUrl(ecodeUrl());
+    }
+
+    private void scheduleDeferredEcodeLoad(long delayMs) {
+        if (!dashboardLoaded || ecodeInitialLoadStarted || dashboardWebView == null) return;
+        dashboardWebView.removeCallbacks(ecodeDeferredLoadRunnable);
+        dashboardWebView.postDelayed(ecodeDeferredLoadRunnable, delayMs);
     }
 
     private WebView createWebView(boolean enableNativeBridge) {
@@ -1066,7 +1265,9 @@ public class MainActivity extends Activity {
             @Override
             public void onPageFinished(WebView view, String url) {
                 super.onPageFinished(view, url);
-                cookieManager.flush();
+                if (view != dashboardWebView) {
+                    scheduleDebouncedCookieFlush();
+                }
                 if (view == portalWebView) {
                     if (portalLoadingProgress != null) portalLoadingProgress.setVisibility(View.GONE);
                     portalLoginService = extractLoginService(url);
@@ -1147,12 +1348,17 @@ public class MainActivity extends Activity {
                 } else if (view == dashboardWebView) {
                     dashboardPageReady = true;
                     deliverDashboardLoginProgress();
-                    syncDashboardStatusBarInset();
-                    view.evaluateJavascript("document.documentElement.classList.add('android-shell');", null);
-                    view.evaluateJavascript("window.__prepareNativeEcode && window.__prepareNativeEcode();", null);
+                    float cssInset = statusBarInsetPx / displayDensity;
+                    view.evaluateJavascript(
+                            "document.documentElement.classList.add('android-shell');"
+                                    + "window.__setNativeStatusBarInset&&window.__setNativeStatusBarInset(" + Float.toString(cssInset) + ");"
+                                    + "window.__prepareNativeEcode&&window.__prepareNativeEcode();",
+                            null
+                    );
                     // JS 的启动握手可能比 onPageFinished 更早抵达。此处仅消费
                     // 已保存的握手，不直接新建刷新链路，仍能避免重复请求。
                     completeDashboardHandshakeIfReady();
+                    scheduleDeferredEcodeLoad(1400L);
                 }
             }
 
@@ -1254,8 +1460,9 @@ public class MainActivity extends Activity {
         LinearLayout bar = new LinearLayout(this);
         bar.setOrientation(LinearLayout.HORIZONTAL);
         bar.setPadding(dp(4), dp(4), dp(4), dp(4));
-        bar.setBackground(loginGlassBackground(22));
-        bar.setElevation(dp(3));
+        bar.setBackground(hairlineCardBackground(
+                getColor(isDarkMode() ? R.color.native_surface : R.color.native_surface_subtle), 16));
+        bar.setElevation(isDarkMode() ? 0f : dp(1));
         String[][] methods = {
                 {LOGIN_METHOD_BUILT_IN, "内置登录"},
                 {LOGIN_METHOD_PASSWORD, "原网页账密"},
@@ -1281,11 +1488,7 @@ public class MainActivity extends Activity {
 
     private FrameLayout createBuiltInLoginPanel() {
         FrameLayout panel = new FrameLayout(this);
-        boolean dark = isNativeDarkTheme();
-        panel.setBackground(new GradientDrawable(GradientDrawable.Orientation.TL_BR,
-                new int[]{dark ? Color.rgb(26, 35, 48) : Color.rgb(232, 241, 253),
-                        getColor(R.color.native_background),
-                        dark ? Color.rgb(24, 23, 31) : Color.rgb(247, 242, 249)}));
+        panel.setBackgroundColor(getColor(R.color.native_background));
         ScrollView scroll = new ScrollView(this);
         scroll.setFillViewport(true);
         scroll.setClipToPadding(false);
@@ -1294,10 +1497,11 @@ public class MainActivity extends Activity {
         content.setOrientation(LinearLayout.VERTICAL);
         content.setPadding(dp(24), dp(30), dp(24), dp(28));
 
-        TextView mark = loginText("NEU", 16, getColor(R.color.native_brand_text));
+        TextView mark = loginText("NEU", 15, getColor(R.color.native_on_brand));
         mark.setGravity(Gravity.CENTER);
         mark.setTypeface(null, android.graphics.Typeface.BOLD);
-        mark.setBackground(loginGlassBackground(18));
+        mark.setLetterSpacing(0.06f);
+        mark.setBackground(roundBackground(getColor(R.color.native_brand), 14));
         content.addView(mark, new LinearLayout.LayoutParams(dp(56), dp(56)));
         TextView title = loginText("登录执掌东大", 28, getColor(R.color.native_text_primary));
         title.setTypeface(null, android.graphics.Typeface.BOLD);
@@ -1307,8 +1511,8 @@ public class MainActivity extends Activity {
         LinearLayout form = new LinearLayout(this);
         form.setOrientation(LinearLayout.VERTICAL);
         form.setPadding(dp(18), dp(18), dp(18), dp(18));
-        form.setBackground(loginGlassBackground(24));
-        form.setElevation(dp(1));
+        form.setBackground(hairlineCardBackground(getColor(R.color.native_surface), 18));
+        form.setElevation(isDarkMode() ? 0f : dp(1));
         builtInUsernameInput = builtInLoginField("请输入学号", InputType.TYPE_CLASS_TEXT);
         builtInUsernameInput.setImeOptions(EditorInfo.IME_ACTION_NEXT);
         if (Build.VERSION.SDK_INT >= 26) builtInUsernameInput.setAutofillHints(View.AUTOFILL_HINT_USERNAME);
@@ -1329,6 +1533,7 @@ public class MainActivity extends Activity {
         passwordField.addView(builtInPasswordInput, fullScreenParams());
         Button passwordVisibility = loginButton("显示", false);
         passwordVisibility.setTextSize(11);
+        passwordVisibility.setTextColor(getColor(R.color.native_text_primary));
         passwordVisibility.setContentDescription("显示密码");
         passwordVisibility.setOnClickListener(view -> {
             boolean show = builtInPasswordInput.getTransformationMethod() instanceof PasswordTransformationMethod;
@@ -1348,6 +1553,7 @@ public class MainActivity extends Activity {
         builtInCodeRow.addView(builtInCodeInput, new LinearLayout.LayoutParams(0, dp(52), 1f));
         builtInCodeSendButton = loginButton("获取验证码", false);
         builtInCodeSendButton.setTextSize(12);
+        styleSecondarySurfaceButton(builtInCodeSendButton, getColor(R.color.native_surface_subtle), 12);
         builtInCodeSendButton.setOnClickListener(view -> requestBuiltInSmsCode());
         LinearLayout.LayoutParams codeButtonParams = new LinearLayout.LayoutParams(dp(100), dp(52));
         codeButtonParams.setMargins(dp(8), 0, 0, 0);
@@ -1358,13 +1564,13 @@ public class MainActivity extends Activity {
         builtInTrustDeviceCheck = new CheckBox(this);
         builtInTrustDeviceCheck.setText("信任此设备");
         builtInTrustDeviceCheck.setTextColor(getColor(R.color.native_text_primary));
-        builtInTrustDeviceCheck.setButtonTintList(ColorStateList.valueOf(getColor(R.color.native_brand_text)));
+        builtInTrustDeviceCheck.setButtonTintList(ColorStateList.valueOf(getColor(R.color.native_brand)));
         builtInTrustDeviceCheck.setTextSize(13);
         builtInTrustDeviceCheck.setMinHeight(dp(44));
         builtInTrustDeviceCheck.setChecked(true);
         form.addView(builtInTrustDeviceCheck, loginSpacing(0, 0));
         form.addView(loginText("仅在此设备加密保存，登录失效后自动重试。", 11,
-                getColor(R.color.native_text_tertiary)), loginSpacing(0, 18));
+                getColor(R.color.native_text_secondary)), loginSpacing(0, 18));
 
         builtInLoginButton = loginButton("登录", true);
         builtInLoginButton.setOnClickListener(view -> {
@@ -1383,15 +1589,15 @@ public class MainActivity extends Activity {
         loginAction.setClipChildren(false);
         loginAction.addView(builtInLoginButton, fullScreenParams());
         builtInLoginProgress = new ProgressBar(this);
-        builtInLoginProgress.setIndeterminateTintList(ColorStateList.valueOf(Color.WHITE));
+        builtInLoginProgress.setIndeterminateTintList(ColorStateList.valueOf(getColor(R.color.native_on_brand)));
         builtInLoginProgress.setVisibility(View.GONE);
         FrameLayout.LayoutParams progressParams = new FrameLayout.LayoutParams(dp(20), dp(20), Gravity.START | Gravity.CENTER_VERTICAL);
         progressParams.leftMargin = dp(20);
         loginAction.addView(builtInLoginProgress, progressParams);
         form.addView(loginAction, new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(52)));
-        builtInLoginStatus = loginText("通过学校统一身份认证安全登录", 12, getColor(R.color.native_text_tertiary));
+        builtInLoginStatus = loginText("通过学校统一身份认证安全登录", 12, getColor(R.color.native_text_secondary));
         builtInLoginStatus.setPadding(dp(12), dp(12), dp(12), dp(12));
-        builtInLoginStatus.setBackground(roundBackground(withAlpha(getColor(R.color.native_surface_subtle), 170), 12));
+        applyBuiltInStatusStyle(false);
         builtInLoginStatus.setAccessibilityLiveRegion(View.ACCESSIBILITY_LIVE_REGION_POLITE);
         content.addView(form, loginSpacing(0, 12));
         content.addView(builtInLoginStatus, loginSpacing(0, 10));
@@ -1399,6 +1605,7 @@ public class MainActivity extends Activity {
         builtInMobileLoginButton = loginButton("", false);
         builtInMobileLoginButton.setText("使用手机验证码登录");
         builtInMobileLoginButton.setTextSize(13);
+        styleSecondarySurfaceButton(builtInMobileLoginButton, getColor(R.color.native_surface), 14);
         builtInMobileLoginButton.setContentDescription("在内置登录流程中使用手机验证码登录");
         builtInMobileLoginButton.setOnClickListener(view -> startBuiltInMobileLogin());
         content.addView(builtInMobileLoginButton, loginSpacing(0, 8));
@@ -1407,12 +1614,14 @@ public class MainActivity extends Activity {
         builtInOpenAcademicButton = loginButton("", false);
         builtInOpenAcademicButton.setText("打开教务系统原网页");
         builtInOpenAcademicButton.setTextSize(11);
+        styleSecondarySurfaceButton(builtInOpenAcademicButton, getColor(R.color.native_surface), 12);
         builtInOpenAcademicButton.setContentDescription("打开教务系统原网页");
         builtInOpenAcademicButton.setOnClickListener(view -> openOfficialAcademicPortal());
         manualNavigationRow.addView(builtInOpenAcademicButton, new LinearLayout.LayoutParams(0, dp(44), 1f));
         builtInCloseLoginButton = loginButton("", false);
         builtInCloseLoginButton.setText("关闭并返回主页");
         builtInCloseLoginButton.setTextSize(11);
+        styleSecondarySurfaceButton(builtInCloseLoginButton, getColor(R.color.native_surface), 12);
         builtInCloseLoginButton.setContentDescription("关闭认证页并返回执掌东大主页");
         builtInCloseLoginButton.setOnClickListener(view -> closePortalLoginToDashboard());
         LinearLayout.LayoutParams closeParams = new LinearLayout.LayoutParams(0, dp(44), 1f);
@@ -1424,8 +1633,10 @@ public class MainActivity extends Activity {
         help.setGravity(Gravity.CENTER);
         help.setMinHeight(dp(44));
         help.setFocusable(true);
-        TextView details = loginText("学号与密码通过学校官方统一身份认证页面提交。勾选信任此设备后，只有登录成功才会将凭据加密保存在本机；取消勾选不会新增保存。验证码不保存。\n\n若学校要求图形验证码或短信验证，请在学校页面完成。登录后仍停在认证页，可打开原网页或返回主页。", 12,
-                getColor(R.color.native_text_tertiary));
+        TextView details = loginText("优先通过智慧东大官方加密接口完成统一身份认证，同时保留学校官方网页认证作为自动兜底。勾选信任此设备后，只有登录成功才会将凭据经 Android Keystore 加密保存在本机；取消勾选不会新增保存。验证码不保存。\n\n若学校要求图形验证码或短信验证，可在本页或学校官方页面完成。登录后仍停在认证页，可打开原网页或返回主页。", 12,
+                getColor(R.color.native_text_secondary));
+        details.setPadding(dp(14), dp(12), dp(14), dp(12));
+        details.setBackground(hairlineCardBackground(getColor(R.color.native_surface), 14));
         details.setVisibility(View.GONE);
         help.setOnClickListener(view -> {
             boolean show = details.getVisibility() != View.VISIBLE;
@@ -1439,25 +1650,37 @@ public class MainActivity extends Activity {
             builtInUsernameInput.setText(saved.username);
             builtInPasswordInput.setText(saved.password);
             builtInLoginStatus.setText("已填入本机保存的账号，可直接登录。");
+            applyBuiltInStatusStyle(false);
         } else if (!lastAcademicLoginError.isEmpty()) {
             builtInLoginStatus.setText(lastAcademicLoginError);
-            builtInLoginStatus.setTextColor(getColor(R.color.native_error));
+            applyBuiltInStatusStyle(true);
         }
         scroll.addView(content, new ScrollView.LayoutParams(ScrollView.LayoutParams.MATCH_PARENT, ScrollView.LayoutParams.WRAP_CONTENT));
         panel.addView(scroll, fullScreenParams());
         return panel;
     }
 
-    private boolean isNativeDarkTheme() {
-        return (getResources().getConfiguration().uiMode & Configuration.UI_MODE_NIGHT_MASK) == Configuration.UI_MODE_NIGHT_YES;
+    private void styleSecondarySurfaceButton(Button button, int fillColor, int radiusDp) {
+        if (button == null) return;
+        button.setTextColor(getColor(R.color.native_text_primary));
+        button.setBackground(hairlineButtonRipple(
+                fillColor,
+                withAlpha(getColor(R.color.native_text_primary), 24),
+                radiusDp,
+                true));
     }
 
-    private GradientDrawable loginGlassBackground(int radius) {
-        int surface = getColor(R.color.native_surface);
-        GradientDrawable drawable = new GradientDrawable(GradientDrawable.Orientation.TL_BR,
-                new int[]{withAlpha(surface, 240), withAlpha(surface, 185)});
-        drawable.setCornerRadius(dp(radius));
-        return drawable;
+    private void applyBuiltInStatusStyle(boolean error) {
+        if (builtInLoginStatus == null) return;
+        if (error) {
+            GradientDrawable errorBg = roundBackground(getColor(R.color.native_error_surface), 12);
+            errorBg.setStroke(Math.max(1, dp(1)), withAlpha(getColor(R.color.native_error), 96));
+            builtInLoginStatus.setBackground(errorBg);
+            builtInLoginStatus.setTextColor(getColor(R.color.native_error));
+        } else {
+            builtInLoginStatus.setBackground(hairlineCardBackground(getColor(R.color.native_surface_subtle), 12));
+            builtInLoginStatus.setTextColor(getColor(R.color.native_text_secondary));
+        }
     }
 
     private TextView loginText(String text, int size, int color) {
@@ -1496,6 +1719,10 @@ public class MainActivity extends Activity {
     private final class LiquidButton extends Button {
         private ObjectAnimator liquidPressAnimator;
         LiquidButton() { super(MainActivity.this); }
+        @Override public void setEnabled(boolean enabled) {
+            super.setEnabled(enabled);
+            setAlpha(enabled ? 1f : 0.55f);
+        }
         @Override public void setPressed(boolean pressed) {
             boolean changed = pressed != isPressed();
             super.setPressed(pressed);
@@ -1532,10 +1759,11 @@ public class MainActivity extends Activity {
         button.setText(text); button.setAllCaps(false); button.setTextSize(15);
         button.setMinHeight(dp(44)); button.setMinimumHeight(dp(44));
         button.setStateListAnimator(null);
-        button.setTextColor(primary ? Color.WHITE : getColor(R.color.native_brand_text));
-        int color = primary ? getColor(R.color.native_brand) : Color.TRANSPARENT;
-        button.setBackground(new RippleDrawable(ColorStateList.valueOf(withAlpha(getColor(R.color.native_brand_text), 32)),
-                roundBackground(color, 16), roundBackground(Color.WHITE, 16)));
+        int textColor = primary ? getColor(R.color.native_on_brand) : getColor(R.color.native_text_primary);
+        int fillColor = primary ? getColor(R.color.native_brand) : Color.TRANSPARENT;
+        int rippleColor = withAlpha(textColor, primary ? 38 : 24);
+        button.setTextColor(textColor);
+        button.setBackground(hairlineButtonRipple(fillColor, rippleColor, 14, false));
         return button;
     }
 
@@ -1546,10 +1774,10 @@ public class MainActivity extends Activity {
         field.setHintTextColor(getColor(R.color.native_text_tertiary));
         field.setPadding(dp(12), 0, dp(12), 0);
         StateListDrawable backgrounds = new StateListDrawable();
-        GradientDrawable focused = roundBackground(withAlpha(getColor(R.color.native_surface_subtle), 220), 12);
-        focused.setStroke(dp(1), withAlpha(getColor(R.color.native_brand_text), 130));
+        GradientDrawable focused = roundBackground(getColor(R.color.native_surface), 12);
+        focused.setStroke(Math.max(2, Math.round(1.5f * displayDensity)), getColor(R.color.native_brand));
         backgrounds.addState(new int[]{android.R.attr.state_focused}, focused);
-        backgrounds.addState(new int[]{}, roundBackground(withAlpha(getColor(R.color.native_surface_subtle), 200), 12));
+        backgrounds.addState(new int[]{}, hairlineCardBackground(getColor(R.color.native_surface_subtle), 12));
         field.setBackground(backgrounds);
         return field;
     }
@@ -1582,22 +1810,7 @@ public class MainActivity extends Activity {
     }
 
     private void applySystemBarInsets() {
-        boolean darkMode = isDarkMode();
-        int systemUiVisibility = View.SYSTEM_UI_FLAG_LAYOUT_STABLE
-                | View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN | View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION;
-        if (!darkMode) systemUiVisibility |= View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR;
-        if (!darkMode && Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            systemUiVisibility |= View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR;
-        }
-        getWindow().getDecorView().setSystemUiVisibility(systemUiVisibility);
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-            WindowInsetsController controller = getWindow().getInsetsController();
-            if (controller != null) {
-                int appearanceMask = WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS
-                        | WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS;
-                controller.setSystemBarsAppearance(darkMode ? 0 : appearanceMask, appearanceMask);
-            }
-        }
+        updateSystemBarsAppearance();
         root.setOnApplyWindowInsetsListener((view, insets) -> {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
                 android.graphics.Insets bars = insets.getInsets(WindowInsets.Type.systemBars() | WindowInsets.Type.displayCutout());
@@ -1637,39 +1850,98 @@ public class MainActivity extends Activity {
             }
             applyEcodePanelVisibility(false);
         }
+        if (moocPanel != null) {
+            moocPanel.setPadding(0, statusBarInsetPx, 0, 0);
+        }
         syncDashboardStatusBarInset();
     }
 
     private void syncDashboardStatusBarInset() {
         if (dashboardWebView == null || !dashboardPageReady) return;
-        float cssInset = statusBarInsetPx / getResources().getDisplayMetrics().density;
+        float cssInset = statusBarInsetPx / displayDensity;
         dashboardWebView.evaluateJavascript("window.__setNativeStatusBarInset && window.__setNativeStatusBarInset("
                 + Float.toString(cssInset) + ");", null);
     }
 
-    private void configureHighRefreshRate() {
-        Display display = root == null ? null : root.getDisplay();
+    private void applyHighRefreshRateToWebView(WebView webView) {
+        if (webView != null && Build.VERSION.SDK_INT >= 35) {
+            webView.setRequestedFrameRate(View.REQUESTED_FRAME_RATE_CATEGORY_HIGH);
+        }
+    }
+
+    private Display resolveActiveDisplay() {
+        Display display = null;
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            try { display = getDisplay(); } catch (Exception ignored) { /* fallback below */ }
+        }
+        if (display == null && root != null) display = root.getDisplay();
         if (display == null) display = getWindowManager().getDefaultDisplay();
+        return display;
+    }
+
+    private void registerAdaptiveRefreshListener() {
+        if (displayListener != null) return;
+        displayManager = (DisplayManager) getSystemService(Context.DISPLAY_SERVICE);
+        if (displayManager == null) return;
+        displayListener = new DisplayManager.DisplayListener() {
+            @Override public void onDisplayAdded(int displayId) {}
+            @Override public void onDisplayRemoved(int displayId) {}
+            @Override public void onDisplayChanged(int displayId) {
+                Display active = resolveActiveDisplay();
+                if (active != null && active.getDisplayId() != displayId) return;
+                if (root != null) {
+                    root.post(() -> configureHighRefreshRate());
+                } else {
+                    configureHighRefreshRate();
+                }
+            }
+        };
+        displayManager.registerDisplayListener(displayListener, new Handler(Looper.getMainLooper()));
+    }
+
+    private void unregisterAdaptiveRefreshListener() {
+        if (displayManager != null && displayListener != null) {
+            try { displayManager.unregisterDisplayListener(displayListener); } catch (Exception ignored) {}
+        }
+        displayListener = null;
+    }
+
+    private void configureHighRefreshRate() {
+        Display display = resolveActiveDisplay();
         if (display == null) return;
         Display.Mode current = display.getMode();
+        if (current == null) return;
+        Display.Mode bestMode = current;
         float preferredRate = current.getRefreshRate();
-        for (Display.Mode mode : display.getSupportedModes()) {
-            if (mode.getPhysicalWidth() == current.getPhysicalWidth()
-                    && mode.getPhysicalHeight() == current.getPhysicalHeight()) {
-                preferredRate = Math.max(preferredRate, mode.getRefreshRate());
+        Display.Mode[] supportedModes = display.getSupportedModes();
+        if (supportedModes != null) {
+            for (Display.Mode mode : supportedModes) {
+                if (mode != null
+                        && mode.getPhysicalWidth() == current.getPhysicalWidth()
+                        && mode.getPhysicalHeight() == current.getPhysicalHeight()
+                        && mode.getRefreshRate() > preferredRate + 0.25f) {
+                    preferredRate = mode.getRefreshRate();
+                    bestMode = mode;
+                }
             }
         }
-        WindowManager.LayoutParams params = getWindow().getAttributes();
-        // 只请求刷新率，不指定分辨率模式；系统仍可按温控、节电策略调度。
-        params.preferredRefreshRate = preferredRate;
-        getWindow().setAttributes(params);
+        int bestModeId = bestMode.getModeId();
+        if (appliedDisplayModeId != bestModeId || Math.abs(appliedPreferredRefreshRate - preferredRate) > 0.25f) {
+            WindowManager.LayoutParams params = getWindow().getAttributes();
+            params.preferredRefreshRate = preferredRate;
+            params.preferredDisplayModeId = bestModeId;
+            getWindow().setAttributes(params);
+            appliedDisplayModeId = bestModeId;
+            appliedPreferredRefreshRate = preferredRate;
+        }
         if (Build.VERSION.SDK_INT >= 35) {
             getWindow().setFrameRateBoostOnTouchEnabled(true);
-            // ViewGroup 的刷新率偏好不会自动传递给 WebView 子节点。
-            root.setRequestedFrameRate(View.REQUESTED_FRAME_RATE_CATEGORY_HIGH);
-            dashboardWebView.setRequestedFrameRate(View.REQUESTED_FRAME_RATE_CATEGORY_HIGH);
-            ecodeWebView.setRequestedFrameRate(View.REQUESTED_FRAME_RATE_CATEGORY_HIGH);
-            portalWebView.setRequestedFrameRate(View.REQUESTED_FRAME_RATE_CATEGORY_HIGH);
+            // ViewGroup 的刷新率偏好不会自动传递给 WebView 子节点，逐个覆盖。
+            if (root != null) root.setRequestedFrameRate(View.REQUESTED_FRAME_RATE_CATEGORY_HIGH);
+            applyHighRefreshRateToWebView(dashboardWebView);
+            applyHighRefreshRateToWebView(ecodeWebView);
+            applyHighRefreshRateToWebView(portalWebView);
+            applyHighRefreshRateToWebView(moocWebView);
         }
     }
 
@@ -1717,6 +1989,7 @@ public class MainActivity extends Activity {
 
     private void showPortal(boolean forceLoginPage) {
         runOnUiThread(() -> {
+            ensurePortalUi();
             dashboardVisible = false;
             applyCurrentSystemBarInsets();
             exitBackgroundLoginMode();
@@ -1739,7 +2012,7 @@ public class MainActivity extends Activity {
             if (portalQrActionButton != null) {
                 showQrActionLoadingIfNeeded(portalWebView.getUrl());
             }
-            cookieManager.flush();
+            scheduleDebouncedCookieFlush();
             portalWebView.postDelayed(this::installPortalQrCapture, 180);
             if (LOGIN_METHOD_MOBILE.equals(loginMethodForCurrentPortal) || builtInMobileLoginMode) {
                 portalWebView.postDelayed(this::activatePortalMobileLogin, BUILT_IN_LOGIN_TAB_SETTLE_MS);
@@ -1749,6 +2022,7 @@ public class MainActivity extends Activity {
 
     private void openPortalForReauthentication() {
         runOnUiThread(() -> {
+            ensurePortalUi();
             cancelAutomaticBackgroundLogin();
             academicPortalViewerActive = true;
             academicEcodeRedirectAttempts = 0;
@@ -1844,6 +2118,812 @@ public class MainActivity extends Activity {
         });
     }
 
+    private void ensureMoocViewerUi() {
+        if (moocPanel != null) return;
+        moocPanel = new FrameLayout(this);
+        moocPanel.setBackgroundColor(getColor(R.color.native_background));
+        moocPanel.setPadding(0, statusBarInsetPx, 0, 0);
+        moocPanel.setVisibility(View.GONE);
+        moocPanel.setClickable(true);
+        moocPanel.setFocusable(true);
+
+        LinearLayout container = new LinearLayout(this);
+        container.setOrientation(LinearLayout.VERTICAL);
+
+        LinearLayout header = new LinearLayout(this);
+        header.setOrientation(LinearLayout.HORIZONTAL);
+        header.setGravity(Gravity.CENTER_VERTICAL);
+        header.setBackgroundColor(getColor(R.color.native_surface));
+        header.setPadding(dp(16), dp(10), dp(12), dp(10));
+
+        TextView title = new TextView(this);
+        title.setText("中国大学 MOOC");
+        title.setTextColor(getColor(R.color.native_text_primary));
+        title.setTextSize(16);
+        title.setSingleLine(true);
+        title.setEllipsize(android.text.TextUtils.TruncateAt.END);
+        LinearLayout.LayoutParams titleParams = new LinearLayout.LayoutParams(
+                0,
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                1f
+        );
+        header.addView(title, titleParams);
+
+        Button refreshBtn = new Button(this);
+        refreshBtn.setText("刷新");
+        refreshBtn.setAllCaps(false);
+        refreshBtn.setStateListAnimator(null);
+        refreshBtn.setTextColor(getColor(R.color.native_brand_text));
+        refreshBtn.setBackground(hairlineButtonRipple(
+                Color.TRANSPARENT,
+                withAlpha(getColor(R.color.native_text_primary), 24),
+                8,
+                false));
+        refreshBtn.setOnClickListener(v -> {
+            if (moocWebView == null) return;
+            String currentUrl = moocWebView.getUrl();
+            if (currentUrl == null || currentUrl.isEmpty()
+                    || currentUrl.contains("/passport/logingate/")
+                    || currentUrl.startsWith("chrome-error://")) {
+                clearStaleMoocCookies();
+                moocWebView.clearCache(true);
+                moocWebView.loadUrl(MOOC_LOGIN_URL);
+            } else {
+                moocWebView.reload();
+            }
+        });
+        header.addView(refreshBtn);
+
+        Button doneBtn = new Button(this);
+        doneBtn.setText("完成并返回");
+        doneBtn.setAllCaps(false);
+        doneBtn.setStateListAnimator(null);
+        doneBtn.setTextColor(getColor(R.color.native_on_brand));
+        doneBtn.setBackground(hairlineButtonRipple(
+                getColor(R.color.native_brand),
+                withAlpha(getColor(R.color.native_on_brand), 38),
+                10,
+                false));
+        doneBtn.setPadding(dp(14), dp(6), dp(14), dp(6));
+        doneBtn.setOnClickListener(v -> hideMoocViewer());
+        header.addView(doneBtn);
+
+        View divider = new View(this);
+        divider.setBackgroundColor(getColor(R.color.native_border));
+
+        moocQuickFillBar = new LinearLayout(this);
+        moocQuickFillBar.setOrientation(LinearLayout.HORIZONTAL);
+        moocQuickFillBar.setGravity(Gravity.CENTER_VERTICAL);
+        moocQuickFillBar.setBackgroundColor(getColor(R.color.native_surface_subtle));
+        moocQuickFillBar.setPadding(dp(12), dp(6), dp(12), dp(6));
+        moocQuickFillBar.setVisibility(View.GONE);
+
+        TextView quickHint = new TextView(this);
+        quickHint.setText("已加密保存账号");
+        quickHint.setTextColor(getColor(R.color.native_text_secondary));
+        quickHint.setTextSize(12);
+        moocQuickFillBar.addView(quickHint, new LinearLayout.LayoutParams(
+                0,
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                1f
+        ));
+
+        Button copyAccBtn = new Button(this);
+        copyAccBtn.setText("复制账号");
+        copyAccBtn.setAllCaps(false);
+        copyAccBtn.setTextColor(getColor(R.color.native_brand_text));
+        copyAccBtn.setBackgroundColor(Color.TRANSPARENT);
+        copyAccBtn.setOnClickListener(v -> {
+            LoginCredentials saved = loadMoocCredentials();
+            if (!saved.username.isEmpty() && copyTextToClipboard("慕课账号", saved.username)) {
+                Toast.makeText(this, "已复制慕课账号", Toast.LENGTH_SHORT).show();
+            }
+        });
+        moocQuickFillBar.addView(copyAccBtn);
+
+        Button copyPwdBtn = new Button(this);
+        copyPwdBtn.setText("复制密码");
+        copyPwdBtn.setAllCaps(false);
+        copyPwdBtn.setTextColor(getColor(R.color.native_brand_text));
+        copyPwdBtn.setBackgroundColor(Color.TRANSPARENT);
+        copyPwdBtn.setOnClickListener(v -> {
+            LoginCredentials saved = loadMoocCredentials();
+            if (!saved.password.isEmpty() && copyTextToClipboard("慕课密码", saved.password)) {
+                Toast.makeText(this, "已复制慕课密码", Toast.LENGTH_SHORT).show();
+            }
+        });
+        moocQuickFillBar.addView(copyPwdBtn);
+
+        moocWebView = new BackgroundLoginWebView(this);
+        WebSettings settings = moocWebView.getSettings();
+        settings.setJavaScriptEnabled(true);
+        settings.setDomStorageEnabled(true);
+        settings.setDatabaseEnabled(true);
+        settings.setUserAgentString(MOOC_DESKTOP_USER_AGENT);
+        settings.setUseWideViewPort(true);
+        settings.setLoadWithOverviewMode(true);
+        settings.setSupportZoom(true);
+        settings.setBuiltInZoomControls(true);
+        settings.setDisplayZoomControls(false);
+        settings.setJavaScriptCanOpenWindowsAutomatically(false);
+        cookieManager.setAcceptCookie(true);
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
+            cookieManager.setAcceptThirdPartyCookies(moocWebView, true);
+        }
+        moocWebView.addJavascriptInterface(new MoocLoginBridge(), "MoocLoginHelper");
+        moocWebView.setWebViewClient(new WebViewClient() {
+            @Override
+            public boolean shouldOverrideUrlLoading(WebView view, String url) {
+                if (url == null) return true;
+                String lower = url.toLowerCase(Locale.ROOT);
+                return !(lower.startsWith("https://") || lower.startsWith("http://"));
+            }
+
+            @Override
+            public WebResourceResponse shouldInterceptRequest(WebView view, WebResourceRequest request) {
+                if (moocAutoLoginInProgress && request != null && request.getUrl() != null
+                        && "GET".equalsIgnoreCase(request.getMethod())) {
+                    String host = request.getUrl().getHost();
+                    String path = request.getUrl().getPath();
+                    if (host != null && path != null
+                            && ("reg.icourse163.org".equalsIgnoreCase(host) || "dl.reg.163.com".equalsIgnoreCase(host))
+                            && path.contains("/webzj/") && path.endsWith("index_dl2_new.html")) {
+                        String reportNonce = moocReportNonce;
+                        String fillNonce = moocAutofillNonce;
+                        boolean isPhone = moocAutofillIsPhone;
+                        if (!reportNonce.isEmpty()) {
+                            return fetchAndInjectMoocUrsIframe(request.getUrl().toString(), fillNonce, reportNonce, isPhone);
+                        }
+                    }
+                }
+                return super.shouldInterceptRequest(view, request);
+            }
+
+            @Override
+            public void onReceivedError(WebView view, WebResourceRequest request, WebResourceError error) {
+                super.onReceivedError(view, request, error);
+                if (request == null || request.isForMainFrame()) {
+                    int code = error == null ? -1 : error.getErrorCode();
+                    String desc = error == null ? "" : String.valueOf(error.getDescription());
+                    if ((code == WebViewClient.ERROR_REDIRECT_LOOP || desc.contains("ERR_TOO_MANY_REDIRECTS"))
+                            && moocRedirectRecoveryCount < 1) {
+                        moocRedirectRecoveryCount += 1;
+                        runOnUiThread(() -> {
+                            clearStaleMoocCookies();
+                            view.clearCache(true);
+                            view.clearHistory();
+                            if (moocViewerVisible) {
+                                Toast.makeText(MainActivity.this, "检测到慕课重定向循环，已自动清理旧会话并重试", Toast.LENGTH_SHORT).show();
+                            }
+                            view.loadUrl(MOOC_LOGIN_URL);
+                        });
+                    }
+                }
+            }
+
+            @Override
+            public void onPageFinished(WebView view, String url) {
+                super.onPageFinished(view, url);
+                scheduleDebouncedCookieFlush();
+                updateMoocQuickFillVisibility(url);
+                if (url != null && url.contains("/member/login.htm")) {
+                    assistMoocDesktopLoginPage(view);
+                } else if (moocAutoLoginInProgress && url != null && url.startsWith(MOOC_ORIGIN + "/")
+                        && !url.contains("/passport/logingate/")) {
+                    verifyMoocWebViewLoggedInAndFinish(view);
+                }
+            }
+        });
+        applyHighRefreshRateToWebView(moocWebView);
+
+        container.addView(header, new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+        ));
+        container.addView(moocQuickFillBar, new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+        ));
+        container.addView(divider, new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                Math.max(1, dp(1))
+        ));
+        container.addView(moocWebView, new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                0,
+                1f
+        ));
+        moocPanel.addView(container, fullScreenParams());
+        if (root != null) {
+            root.addView(moocPanel, fullScreenParams());
+        }
+    }
+
+    private boolean hasMoocAuthenticatedCookies() {
+        String raw = cookieManager.getCookie(MOOC_ORIGIN + "/");
+        if (raw == null || raw.isEmpty()) return false;
+        String csrf = extractCookieValue(raw, "NTESSTUDYSI");
+        String studySess = extractCookieValue(raw, "STUDY_SESS");
+        String studyInfo = extractCookieValue(raw, "STUDY_INFO");
+        return csrf != null && !csrf.isEmpty()
+                && ((studySess != null && !studySess.isEmpty()) || (studyInfo != null && !studyInfo.isEmpty()));
+    }
+
+    /**
+     * 仅清理中国大学 MOOC 与网易 URS 登录域下可能引起重定向循环的过期/半成品会话 Cookie。
+     * 绝不触碰 neu.edu.cn / webvpn.neu.edu.cn / pass.neu.edu.cn / jwxt.neu.edu.cn 等任何学校 Cookie。
+     */
+    private void clearStaleMoocCookies() {
+        String[] origins = {
+                "https://www.icourse163.org/",
+                "https://icourse163.org/",
+                "https://reg.icourse163.org/",
+                "https://dl.reg.163.com/",
+                "https://reg.163.com/"
+        };
+        String[] knownNames = {
+                "NTESSTUDYSI", "STUDY_SESS", "STUDY_INFO", "STUDY_PERSIST", "STUDY_PINFO",
+                "NTES_SESS", "P_INFO", "S_INFO", "S_OINFO", "NTES_P_UTID",
+                "EDUWEBIMAGE", "slgt", "JSESSIONID", "URS_SESS", "NETEASE_WDA_UID"
+        };
+        for (String origin : origins) {
+            boolean isIcourse = origin.contains("icourse163.org");
+            String existing = cookieManager.getCookie(origin);
+            java.util.LinkedHashSet<String> names = new java.util.LinkedHashSet<>(java.util.Arrays.asList(knownNames));
+            if (existing != null && !existing.isEmpty()) {
+                for (String pair : existing.split(";")) {
+                    int eq = pair.indexOf('=');
+                    if (eq > 0) {
+                        String n = pair.substring(0, eq).trim();
+                        if (!n.isEmpty()) names.add(n);
+                    }
+                }
+            }
+            for (String name : names) {
+                cookieManager.setCookie(origin, name + "=; Max-Age=0; Path=/");
+                if (isIcourse) {
+                    cookieManager.setCookie(origin, name + "=; Max-Age=0; Path=/; Domain=.icourse163.org");
+                } else {
+                    cookieManager.setCookie(origin, name + "=; Max-Age=0; Path=/; Domain=.reg.163.com");
+                    cookieManager.setCookie(origin, name + "=; Max-Age=0; Path=/; Domain=.163.com");
+                }
+            }
+        }
+        try {
+            cookieManager.flush();
+        } catch (Exception ignored) { /* best effort flush */ }
+    }
+
+    private final class MoocLoginBridge {
+        @android.webkit.JavascriptInterface
+        public String consumeCredentials(String nonce) {
+            if (!moocAutoLoginInProgress || !moocAutoLoginPendingFill
+                    || nonce == null || nonce.isEmpty() || !nonce.equals(moocAutofillNonce)) {
+                return "";
+            }
+            moocAutoLoginPendingFill = false;
+            moocAutofillNonce = "";
+            LoginCredentials saved = loadMoocCredentials();
+            if (!saved.isComplete()) return "";
+            try {
+                JSONObject obj = new JSONObject();
+                obj.put("account", saved.username);
+                obj.put("password", saved.password);
+                return obj.toString();
+            } catch (Exception ignored) {
+                return "";
+            }
+        }
+
+        @android.webkit.JavascriptInterface
+        public void reportStatus(String nonce, String status, String detail) {
+            if (nonce == null || nonce.isEmpty() || !nonce.equals(moocReportNonce)) return;
+            final String safeStatus = status == null ? "" : status.trim();
+            final String safeDetail = detail == null ? "" : detail.trim();
+            runOnUiThread(() -> handleMoocAutoLoginBridgeStatus(safeStatus, safeDetail));
+        }
+    }
+
+    private void handleMoocAutoLoginBridgeStatus(String status, String detail) {
+        if (!moocAutoLoginInProgress) return;
+        final long opId = activeMoocLoginOpId;
+        if ("submitted".equals(status)) {
+            scheduleMoocSessionPoll(opId);
+            return;
+        }
+        if ("challenge".equals(status)) {
+            cancelMoocLoginTimers();
+            revealMoocViewerForInteractiveStep("网易登录需要人工完成安全验证，完成后将自动返回");
+            return;
+        }
+        if ("error".equals(status)) {
+            String msg = detail.isEmpty() ? "中国大学 MOOC 登录失败，请核对账号或密码" : detail;
+            cancelMoocLoginTimers();
+            moocAutoLoginPendingFill = false;
+            moocAutofillNonce = "";
+            moocReportNonce = "";
+            if (moocAutoLoginBackground) {
+                moocAutoLoginInProgress = false;
+                exitMoocBackgroundMode();
+                if (moocWebView != null) moocWebView.loadUrl("about:blank");
+            } else {
+                revealMoocViewerForInteractiveStep(msg);
+            }
+            notifyDashboardMoocLoginResult(false, msg);
+        }
+    }
+
+    private String buildMoocUrsInjectScript(String fillNonce, String reportNonce, boolean isPhone) {
+        String safeFill = JSONObject.quote(fillNonce == null ? "" : fillNonce);
+        String safeReport = JSONObject.quote(reportNonce == null ? "" : reportNonce);
+        return "<script>(function(){"
+                + "var fn=" + safeFill + ",rn=" + safeReport + ",isP=" + (isPhone ? "true" : "false") + ";"
+                + "var sub=false,reported=false,tries=0;"
+                + "var vis=function(e){if(!e)return false;var s=getComputedStyle(e),r=e.getBoundingClientRect();return s.display!=='none'&&s.visibility!=='hidden'&&r.width>0&&r.height>0;};"
+                + "var setV=function(i,v){var d=Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,'value');if(d&&d.set)d.set.call(i,v);else i.value=v;i.dispatchEvent(new Event('input',{bubbles:true}));i.dispatchEvent(new Event('change',{bubbles:true}));i.dispatchEvent(new Event('blur',{bubbles:true}));};"
+                + "var rep=function(st,msg){try{window.MoocLoginHelper&&window.MoocLoginHelper.reportStatus(rn,st,msg||'');}catch(e){}};"
+                + "var timer=setInterval(function(){"
+                + "tries++;if(tries>45){clearInterval(timer);return;}"
+                + "try{"
+                + "var pField=document.querySelector('#phoneipt'),eField=document.querySelector('input.dlemail,input[data-type=\"email\"]'),t0=document.querySelector('a.tab0');"
+                + "if(isP&&!pField&&!t0)return;"
+                + "if(!isP&&!eField)return;"
+                + "var bt=String(document.body&&document.body.innerText||'');"
+                + "var ch=Array.prototype.some.call(document.querySelectorAll('[class*=\"yidun\"],[class*=\"captcha\"],.j-captcha,.nc-container,input[name*=\"captcha\" i]'),vis)||/拖动滑块|点击完成验证|安全验证|请输入短信验证码|人机验证/.test(bt);"
+                + "if(ch){if(!reported){reported=true;rep('challenge','');}clearInterval(timer);return;}"
+                + "var err=Array.prototype.slice.call(document.querySelectorAll('.ferrorhead,.u-error,.m-error,.j-error')).find(vis);"
+                + "if(err){var em=String(err.innerText||err.textContent||'').trim();if(/错误|不存在|频繁|失败|冻结|未注册/.test(em)){if(!reported){reported=true;rep('error',em);}clearInterval(timer);return;}}"
+                + "if(sub)return;"
+                + "var pwd=Array.prototype.slice.call(document.querySelectorAll('input[type=\"password\"]')).find(vis);"
+                + "if(isP&&!pwd){if(vis(t0))t0.click();return;}"
+                + "var usr=isP?(vis(pField)?pField:null):Array.prototype.slice.call(document.querySelectorAll('input.dlemail,input[data-type=\"email\"]')).find(vis);"
+                + "if(!usr||!pwd)return;"
+                + "var raw=window.MoocLoginHelper&&window.MoocLoginHelper.consumeCredentials(fn);"
+                + "var creds=raw?JSON.parse(raw):null;"
+                + "if(!creds||!creds.account||!creds.password){clearInterval(timer);return;}"
+                + "setV(usr,creds.account);setV(pwd,creds.password);"
+                + "var un=document.querySelector('input#un-login');if(un&&!un.checked)un.click();"
+                + "var cb=document.querySelector('.u-checkbox');if(cb&&!/u-checkbox-select/i.test(cb.className||''))cb.click();"
+                + "var ag=document.querySelector('.u-zc-agree input[type=\"checkbox\"],.u-dl-agree input[type=\"checkbox\"]');if(ag&&!ag.checked)ag.click();"
+                + "var btn=isP?(document.querySelector('a#submitBtn')||document.querySelector('a.u-loginbtn')):(document.querySelector('a#dologin')||document.querySelector('a.u-loginbtn'));"
+                + "if(vis(btn)){sub=true;btn.click();rep('submitted','');}"
+                + "}catch(e){}"
+                + "},300);"
+                + "})();</script>";
+    }
+
+    private WebResourceResponse fetchAndInjectMoocUrsIframe(String urlText, String fillNonce, String reportNonce, boolean isPhone) {
+        HttpURLConnection connection = null;
+        try {
+            URL url = new URL(urlText);
+            connection = (HttpURLConnection) url.openConnection();
+            connection.setRequestMethod("GET");
+            connection.setConnectTimeout(8000);
+            connection.setReadTimeout(8000);
+            connection.setInstanceFollowRedirects(true);
+            connection.setUseCaches(false);
+            connection.setRequestProperty("User-Agent", MOOC_DESKTOP_USER_AGENT);
+            connection.setRequestProperty("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8");
+            connection.setRequestProperty("Accept-Encoding", "gzip, deflate");
+            String cookie = cookieManager.getCookie(urlText);
+            if (cookie != null && !cookie.isEmpty()) {
+                connection.setRequestProperty("Cookie", cookie);
+            }
+            int status = connection.getResponseCode();
+            storeResponseCookies(urlText, connection.getHeaderFields());
+            if (status != 200) return null;
+            String html = readResponse(wrapDecodedStream(connection, connection.getInputStream()));
+            if (html == null || html.isEmpty()) return null;
+            String inject = buildMoocUrsInjectScript(fillNonce, reportNonce, isPhone);
+            int bodyClose = html.toLowerCase(Locale.ROOT).lastIndexOf("</body>");
+            String modified = bodyClose >= 0
+                    ? html.substring(0, bodyClose) + inject + html.substring(bodyClose)
+                    : html + inject;
+            Map<String, String> respHeaders = new LinkedHashMap<>();
+            respHeaders.put("Cache-Control", "no-store");
+            return new WebResourceResponse(
+                    "text/html",
+                    "UTF-8",
+                    200,
+                    "OK",
+                    respHeaders,
+                    new ByteArrayInputStream(modified.getBytes(StandardCharsets.UTF_8))
+            );
+        } catch (Exception ignored) {
+            return null;
+        } finally {
+            if (connection != null) connection.disconnect();
+        }
+    }
+
+    private void cancelMoocLoginTimers() {
+        if (moocLoginTimeoutRunnable != null) {
+            moocMainHandler.removeCallbacks(moocLoginTimeoutRunnable);
+            moocLoginTimeoutRunnable = null;
+        }
+        if (moocSessionPollRunnable != null) {
+            moocMainHandler.removeCallbacks(moocSessionPollRunnable);
+            moocSessionPollRunnable = null;
+        }
+    }
+
+    private void enterMoocBackgroundMode() {
+        moocViewerVisible = false;
+        if (moocPanel != null) {
+            moocPanel.setClickable(false);
+            moocPanel.setFocusable(false);
+            moocPanel.setAlpha(0.01f);
+            moocPanel.setVisibility(View.VISIBLE);
+        }
+        if (moocWebView != null) {
+            moocWebView.setBackgroundInputBlocked(true);
+            moocWebView.clearFocus();
+            moocWebView.setFocusable(false);
+            moocWebView.setFocusableInTouchMode(false);
+            moocWebView.setClickable(false);
+        }
+        if (dashboardHome != null) {
+            dashboardHome.bringToFront();
+        }
+    }
+
+    private void exitMoocBackgroundMode() {
+        moocViewerVisible = false;
+        if (moocPanel != null) {
+            moocPanel.setVisibility(View.GONE);
+            moocPanel.setAlpha(1f);
+            moocPanel.setClickable(true);
+            moocPanel.setFocusable(true);
+        }
+        if (moocWebView != null) {
+            moocWebView.setBackgroundInputBlocked(false);
+            moocWebView.setFocusable(true);
+            moocWebView.setFocusableInTouchMode(true);
+            moocWebView.setClickable(true);
+        }
+    }
+
+    private void revealMoocViewerForInteractiveStep(String toastMessage) {
+        ensureMoocViewerUi();
+        moocViewerVisible = true;
+        if (moocPanel != null) {
+            moocPanel.setPadding(0, statusBarInsetPx, 0, 0);
+            moocPanel.setAlpha(1f);
+            moocPanel.setClickable(true);
+            moocPanel.setFocusable(true);
+            moocPanel.setVisibility(View.VISIBLE);
+            moocPanel.bringToFront();
+        }
+        if (moocWebView != null) {
+            moocWebView.setBackgroundInputBlocked(false);
+            moocWebView.setFocusable(true);
+            moocWebView.setFocusableInTouchMode(true);
+            moocWebView.setClickable(true);
+            updateMoocQuickFillVisibility(moocWebView.getUrl());
+        }
+        if (toastMessage != null && !toastMessage.isEmpty()) {
+            Toast.makeText(this, toastMessage, Toast.LENGTH_LONG).show();
+        }
+    }
+
+    private void notifyDashboardMoocLoginResult(boolean ok, String message) {
+        if (dashboardWebView != null && dashboardLoaded) {
+            String quotedMsg = JSONObject.quote(message == null ? "" : message);
+            String js = "window.__onAndroidMoocLoginResult && window.__onAndroidMoocLoginResult("
+                    + (ok ? "true" : "false") + ", " + quotedMsg + ");";
+            dashboardWebView.evaluateJavascript(js, null);
+        }
+    }
+
+    private void finishMoocAutoLoginSuccess(long opId) {
+        if (!moocAutoLoginInProgress || opId != activeMoocLoginOpId) return;
+        cancelMoocLoginTimers();
+        moocAutoLoginInProgress = false;
+        moocAutoLoginPendingFill = false;
+        moocAutofillNonce = "";
+        moocReportNonce = "";
+        exitMoocBackgroundMode();
+        if (moocWebView != null) {
+            moocWebView.loadUrl("about:blank");
+        }
+        networkExecutor.execute(cookieManager::flush);
+        notifyDashboardMoocLoginResult(true, "");
+    }
+
+    private void cancelMoocAutoLogin(long opId, String message) {
+        if (!moocAutoLoginInProgress || opId != activeMoocLoginOpId) return;
+        cancelMoocLoginTimers();
+        moocAutoLoginInProgress = false;
+        moocAutoLoginPendingFill = false;
+        moocAutofillNonce = "";
+        moocReportNonce = "";
+        exitMoocBackgroundMode();
+        if (moocWebView != null) {
+            moocWebView.loadUrl("about:blank");
+        }
+        notifyDashboardMoocLoginResult(false, message);
+    }
+
+    private void scheduleMoocSessionPoll(long opId) {
+        if (moocSessionPollRunnable != null) {
+            moocMainHandler.removeCallbacks(moocSessionPollRunnable);
+        }
+        final int[] attempts = new int[]{0};
+        moocSessionPollRunnable = new Runnable() {
+            @Override
+            public void run() {
+                if (!moocAutoLoginInProgress || opId != activeMoocLoginOpId) return;
+                if (hasMoocAuthenticatedCookies()) {
+                    finishMoocAutoLoginSuccess(opId);
+                    return;
+                }
+                if (moocWebView != null) {
+                    String currentUrl = moocWebView.getUrl();
+                    if (currentUrl != null && currentUrl.startsWith(MOOC_ORIGIN + "/")
+                            && !currentUrl.contains("/passport/logingate/")) {
+                        verifyMoocWebViewLoggedInAndFinish(moocWebView);
+                    }
+                }
+                attempts[0] += 1;
+                if (attempts[0] < 15 && moocAutoLoginInProgress && opId == activeMoocLoginOpId) {
+                    moocMainHandler.postDelayed(this, 600);
+                }
+            }
+        };
+        moocMainHandler.postDelayed(moocSessionPollRunnable, 600);
+    }
+
+    private void showMoocViewer(String urlText) {
+        ensureMoocViewerUi();
+        String target = isAllowedMoocOpenUrl(urlText) ? urlText : MOOC_HOME_URL;
+        if (target.contains("/member/login.htm") && !hasMoocAuthenticatedCookies()) {
+            clearStaleMoocCookies();
+            moocRedirectRecoveryCount = 0;
+        }
+        revealMoocViewerForInteractiveStep(null);
+        updateMoocQuickFillVisibility(target);
+        if (moocWebView != null) {
+            moocWebView.loadUrl(target);
+        }
+    }
+
+    private void hideMoocViewer() {
+        boolean wasAutoLogin = moocAutoLoginInProgress;
+        cancelMoocLoginTimers();
+        moocAutoLoginInProgress = false;
+        moocAutoLoginPendingFill = false;
+        moocAutofillNonce = "";
+        moocReportNonce = "";
+        exitMoocBackgroundMode();
+        if (wasAutoLogin && moocWebView != null) {
+            moocWebView.loadUrl("about:blank");
+        }
+        networkExecutor.execute(cookieManager::flush);
+        if (dashboardWebView != null && dashboardLoaded) {
+            String js = wasAutoLogin
+                    ? "window.__onAndroidMoocLoginResult && window.__onAndroidMoocLoginResult(false, '已关闭登录窗口');"
+                    : "window.__onAndroidMoocClosed && window.__onAndroidMoocClosed();";
+            dashboardWebView.evaluateJavascript(js, null);
+        }
+    }
+
+    private void updateMoocQuickFillVisibility(String url) {
+        if (moocQuickFillBar == null) return;
+        boolean show = url != null && url.contains("/member/login.htm") && loadMoocCredentials().isComplete();
+        moocQuickFillBar.setVisibility(show ? View.VISIBLE : View.GONE);
+    }
+
+    private void assistMoocDesktopLoginPage(WebView view) {
+        LoginCredentials saved = loadMoocCredentials();
+        if (!saved.isComplete() || view == null) return;
+        boolean isPhone = saved.username.matches("^1\\d{10}$");
+        String script = "(function(isPhone){try{"
+                + "var tabs=Array.prototype.slice.call(document.querySelectorAll('.ux-tabs-underline_hd li, .ux-urs-login-urs-tabs li'));"
+                + "for(var i=0;i<tabs.length;i++){var t=(tabs[i].innerText||tabs[i].textContent||'');"
+                + "if(isPhone?/手机/.test(t):/邮箱|网易/.test(t)){if(!/z-sel|active/i.test(tabs[i].className||''))tabs[i].click();break;}}"
+                + "}catch(e){}})(" + (isPhone ? "true" : "false") + ");";
+        view.evaluateJavascript(script, null);
+    }
+
+    private void verifyMoocWebViewLoggedInAndFinish(WebView view) {
+        if (view == null || !moocAutoLoginInProgress) return;
+        final long opId = activeMoocLoginOpId;
+        if (hasMoocAuthenticatedCookies()) {
+            finishMoocAutoLoginSuccess(opId);
+            return;
+        }
+        view.evaluateJavascript(
+                "(function(){try{return Boolean(window.webUser && window.webUser.id);}catch(e){return false;}})()",
+                value -> {
+                    if (!"true".equals(value) || !moocAutoLoginInProgress || opId != activeMoocLoginOpId) return;
+                    finishMoocAutoLoginSuccess(opId);
+                }
+        );
+    }
+
+    private String maskMoocAccount(String account) {
+        String raw = account == null ? "" : account.trim();
+        if (raw.isEmpty()) return "";
+        if (raw.matches("^1\\d{10}$")) return raw.substring(0, 3) + "****" + raw.substring(raw.length() - 4);
+        int at = raw.indexOf('@');
+        if (at > 1) {
+            String local = raw.substring(0, at);
+            return local.substring(0, Math.min(2, local.length())) + "***" + raw.substring(at);
+        }
+        return raw.length() <= 3 ? "***" : raw.substring(0, 2) + "***" + raw.substring(raw.length() - 2);
+    }
+
+    private LoginCredentials loadMoocCredentials() {
+        LoginCredentials cached = cachedMoocCredentials;
+        if (cached != null) return cached;
+        synchronized (moocCredentialsLock) {
+            cached = cachedMoocCredentials;
+            if (cached != null) return cached;
+            if (preferences == null) return new LoginCredentials("", "");
+            String encoded = preferences.getString(MOOC_CREDENTIALS_KEY, "");
+            if (encoded == null || encoded.isEmpty()) {
+                cached = new LoginCredentials("", "");
+                cachedMoocCredentials = cached;
+                return cached;
+            }
+            try {
+                JSONObject envelope = new JSONObject(encoded);
+                byte[] iv = Base64.decode(envelope.getString("iv"), Base64.NO_WRAP);
+                byte[] encrypted = Base64.decode(envelope.getString("ciphertext"), Base64.NO_WRAP);
+                Cipher cipher = Cipher.getInstance("AES/GCM/NoPadding");
+                cipher.init(Cipher.DECRYPT_MODE, getOrCreateLoginSecretKey(), new GCMParameterSpec(128, iv));
+                JSONObject payload = new JSONObject(new String(cipher.doFinal(encrypted), StandardCharsets.UTF_8));
+                cached = new LoginCredentials(payload.optString("account", ""), payload.optString("password", ""));
+                cachedMoocCredentials = cached;
+                return cached;
+            } catch (Exception ignored) {
+                preferences.edit().remove(MOOC_CREDENTIALS_KEY).apply();
+                cached = new LoginCredentials("", "");
+                cachedMoocCredentials = cached;
+                return cached;
+            }
+        }
+    }
+
+    private String saveMoocCredentialsJson(String account, String password, boolean autoLogin) {
+        JSONObject reply = new JSONObject();
+        try {
+            if (preferences == null) {
+                reply.put("ok", false);
+                reply.put("error", "应用存储不可用");
+                return reply.toString();
+            }
+            String trimmedAccount = account == null ? "" : account.trim();
+            if (trimmedAccount.isEmpty()) {
+                reply.put("ok", false);
+                reply.put("error", "请输入中国大学 MOOC 账号");
+                return reply.toString();
+            }
+            LoginCredentials existing = loadMoocCredentials();
+            String effectivePassword = password != null && !password.isEmpty()
+                    ? password
+                    : (trimmedAccount.equals(existing.username) ? existing.password : "");
+            if (effectivePassword.isEmpty()) {
+                reply.put("ok", false);
+                reply.put("error", "请输入中国大学 MOOC 密码");
+                return reply.toString();
+            }
+            synchronized (moocCredentialsLock) {
+                cachedMoocCredentials = new LoginCredentials(trimmedAccount, effectivePassword);
+            }
+            JSONObject payload = new JSONObject();
+            payload.put("account", trimmedAccount);
+            payload.put("password", effectivePassword);
+            Cipher cipher = Cipher.getInstance("AES/GCM/NoPadding");
+            cipher.init(Cipher.ENCRYPT_MODE, getOrCreateLoginSecretKey());
+            byte[] encrypted = cipher.doFinal(payload.toString().getBytes(StandardCharsets.UTF_8));
+            JSONObject envelope = new JSONObject();
+            envelope.put("version", 1);
+            envelope.put("iv", Base64.encodeToString(cipher.getIV(), Base64.NO_WRAP));
+            envelope.put("ciphertext", Base64.encodeToString(encrypted, Base64.NO_WRAP));
+            preferences.edit()
+                    .putString(MOOC_CREDENTIALS_KEY, envelope.toString())
+                    .putBoolean(MOOC_AUTO_LOGIN_KEY, autoLogin)
+                    .apply();
+            return getMoocCredentialStateJson();
+        } catch (Exception error) {
+            try {
+                reply.put("ok", false);
+                reply.put("error", "加密保存慕课凭据失败：" + safeErrorMessage(error));
+            } catch (Exception ignored) { /* ignore */ }
+            return reply.toString();
+        }
+    }
+
+    private boolean clearMoocCredentialsStore() {
+        synchronized (moocCredentialsLock) {
+            cachedMoocCredentials = new LoginCredentials("", "");
+        }
+        if (preferences != null) {
+            preferences.edit().remove(MOOC_CREDENTIALS_KEY).remove(MOOC_AUTO_LOGIN_KEY).commit();
+        }
+        return true;
+    }
+
+    private String getMoocCredentialStateJson() {
+        LoginCredentials saved = loadMoocCredentials();
+        boolean hasSaved = saved.isComplete();
+        boolean autoLogin = preferences == null || preferences.getBoolean(MOOC_AUTO_LOGIN_KEY, true);
+        JSONObject res = new JSONObject();
+        try {
+            res.put("ok", true);
+            res.put("hasSaved", hasSaved);
+            res.put("maskedAccount", hasSaved ? maskMoocAccount(saved.username) : "");
+            res.put("autoLogin", autoLogin);
+        } catch (Exception ignored) { /* ignore */ }
+        return res.toString();
+    }
+
+    private void startMoocAutoLoginFlow(boolean background) {
+        LoginCredentials saved = loadMoocCredentials();
+        if (!saved.isComplete()) {
+            runOnUiThread(() -> notifyDashboardMoocLoginResult(false, "尚未保存慕课账号"));
+            return;
+        }
+        runOnUiThread(() -> {
+            ensureMoocViewerUi();
+            cancelMoocLoginTimers();
+            final long opId = ++moocAutoLoginSequence;
+            activeMoocLoginOpId = opId;
+            moocAutoLoginInProgress = true;
+            moocAutoLoginBackground = background;
+            moocRedirectRecoveryCount = 0;
+            moocAutofillIsPhone = saved.username.matches("^1\\d{10}$");
+            moocAutofillNonce = UUID.randomUUID().toString();
+            moocReportNonce = UUID.randomUUID().toString();
+            moocAutoLoginPendingFill = true;
+
+            enterMoocBackgroundMode();
+            clearStaleMoocCookies();
+            if (moocWebView != null) {
+                moocWebView.clearCache(true);
+                moocWebView.clearHistory();
+                moocWebView.loadUrl(MOOC_LOGIN_URL);
+            }
+            moocLoginTimeoutRunnable = () -> {
+                if (!moocAutoLoginInProgress || opId != activeMoocLoginOpId) return;
+                if (hasMoocAuthenticatedCookies()) {
+                    finishMoocAutoLoginSuccess(opId);
+                } else if (!moocAutoLoginBackground) {
+                    revealMoocViewerForInteractiveStep("需要你确认或完成验证，完成后将自动返回");
+                } else {
+                    cancelMoocAutoLogin(opId, "慕课后台自动登录未完成，请点「管理 / 重登」确认");
+                }
+            };
+            moocMainHandler.postDelayed(moocLoginTimeoutRunnable, 16000);
+        });
+    }
+
+    private String loadMoocCachePayload() {
+        synchronized (moocCacheLock) {
+            if (preferences == null) return "";
+            String payload = preferences.getString(MOOC_CACHE_KEY, "");
+            return payload == null ? "" : payload;
+        }
+    }
+
+    private boolean saveMoocCachePayload(String payload) {
+        if (payload == null) return false;
+        if (payload.length() > MOOC_CACHE_MAX_BYTES) return false;
+        synchronized (moocCacheLock) {
+            if (preferences == null) return false;
+            return preferences.edit().putString(MOOC_CACHE_KEY, payload).commit();
+        }
+    }
+
+    private void clearMoocCachePayload() {
+        synchronized (moocCacheLock) {
+            if (preferences != null) {
+                preferences.edit().remove(MOOC_CACHE_KEY).commit();
+            }
+        }
+    }
+
     private void cancelAutomaticBackgroundLogin() {
         sessionEpoch += 1L;
         activeLoginOperationId = ++loginOperationSequence;
@@ -1853,6 +2933,8 @@ public class MainActivity extends Activity {
         builtInLoginChallengeVisible = false;
         builtInInteractiveChallengeVisible = false;
         builtInMobileLoginMode = false;
+        builtInOfficialSmsMode = false;
+        stopOfficialSmsCooldown();
         builtInLoginPortalProbeScheduled = false;
         builtInLoginSessionProbeInProgress = false;
         pendingBuiltInPassword = "";
@@ -1876,13 +2958,11 @@ public class MainActivity extends Activity {
             exitBackgroundLoginMode();
             // 这个值只是上次成功会话的提示，不能因为展示缓存首页就把失效
             // Cookie 标成有效；真实状态由轻量 WebVPN 探测或业务响应确认。
-            cookieManager.flush();
             hidePortalOverlays();
             if (portalWebView != null) portalWebView.setVisibility(View.GONE);
             dashboardHome.setVisibility(View.VISIBLE);
             if (!dashboardLoaded) {
                 dashboardLoaded = true;
-                ecodeWebView.loadUrl(ecodeUrl());
                 dashboardWebView.loadUrl(DASHBOARD_URL);
             }
             if (ecodePanel != null) {
@@ -1924,9 +3004,13 @@ public class MainActivity extends Activity {
     private void saveBuiltInCredentials(String username, String password) {
         if (preferences == null || username == null || username.trim().isEmpty()
                 || password == null || password.isEmpty()) return;
+        String trimmedUser = username.trim();
+        synchronized (credentialsCacheLock) {
+            cachedBuiltInCredentials = new LoginCredentials(trimmedUser, password);
+        }
         try {
             JSONObject payload = new JSONObject();
-            payload.put("username", username.trim());
+            payload.put("username", trimmedUser);
             payload.put("password", password);
             Cipher cipher = Cipher.getInstance("AES/GCM/NoPadding");
             cipher.init(Cipher.ENCRYPT_MODE, getOrCreateLoginSecretKey());
@@ -1942,26 +3026,167 @@ public class MainActivity extends Activity {
     }
 
     private LoginCredentials loadBuiltInCredentials() {
-        if (preferences == null) return new LoginCredentials("", "");
-        String encoded = preferences.getString(BUILT_IN_CREDENTIALS, "");
-        if (encoded == null || encoded.isEmpty()) return new LoginCredentials("", "");
-        try {
-            JSONObject envelope = new JSONObject(encoded);
-            byte[] iv = Base64.decode(envelope.getString("iv"), Base64.NO_WRAP);
-            byte[] encrypted = Base64.decode(envelope.getString("ciphertext"), Base64.NO_WRAP);
-            Cipher cipher = Cipher.getInstance("AES/GCM/NoPadding");
-            cipher.init(Cipher.DECRYPT_MODE, getOrCreateLoginSecretKey(), new GCMParameterSpec(128, iv));
-            JSONObject payload = new JSONObject(new String(
-                    cipher.doFinal(encrypted), StandardCharsets.UTF_8));
-            return new LoginCredentials(payload.optString("username", ""), payload.optString("password", ""));
-        } catch (Exception error) {
-            preferences.edit().remove(BUILT_IN_CREDENTIALS).apply();
-            return new LoginCredentials("", "");
+        LoginCredentials cached = cachedBuiltInCredentials;
+        if (cached != null) return cached;
+        synchronized (credentialsCacheLock) {
+            cached = cachedBuiltInCredentials;
+            if (cached != null) return cached;
+            if (preferences == null) return new LoginCredentials("", "");
+            String encoded = preferences.getString(BUILT_IN_CREDENTIALS, "");
+            if (encoded == null || encoded.isEmpty()) {
+                cached = new LoginCredentials("", "");
+                cachedBuiltInCredentials = cached;
+                return cached;
+            }
+            try {
+                JSONObject envelope = new JSONObject(encoded);
+                byte[] iv = Base64.decode(envelope.getString("iv"), Base64.NO_WRAP);
+                byte[] encrypted = Base64.decode(envelope.getString("ciphertext"), Base64.NO_WRAP);
+                Cipher cipher = Cipher.getInstance("AES/GCM/NoPadding");
+                cipher.init(Cipher.DECRYPT_MODE, getOrCreateLoginSecretKey(), new GCMParameterSpec(128, iv));
+                JSONObject payload = new JSONObject(new String(
+                        cipher.doFinal(encrypted), StandardCharsets.UTF_8));
+                cached = new LoginCredentials(payload.optString("username", ""), payload.optString("password", ""));
+                cachedBuiltInCredentials = cached;
+                return cached;
+            } catch (Exception error) {
+                preferences.edit().remove(BUILT_IN_CREDENTIALS).apply();
+                cached = new LoginCredentials("", "");
+                cachedBuiltInCredentials = cached;
+                return cached;
+            }
         }
     }
 
     private void clearBuiltInCredentials() {
+        synchronized (credentialsCacheLock) {
+            cachedBuiltInCredentials = new LoginCredentials("", "");
+        }
         if (preferences != null) preferences.edit().remove(BUILT_IN_CREDENTIALS).apply();
+    }
+
+    private String academicRequestUserAgent() {
+        return fastAuthClient != null ? fastAuthClient.preferredUserAgent() : AcademicHttpHelper.DEFAULT_USER_AGENT;
+    }
+
+    private void ensureFastAuthClient() {
+        if (fastAuthClient == null && preferences != null) {
+            AcademicHttpHelper.KeyValueStore store = new AcademicHttpHelper.KeyValueStore() {
+                @Override
+                public String getString(String key, String defaultValue) {
+                    return preferences.getString(key, defaultValue);
+                }
+
+                @Override
+                public void putString(String key, String value) {
+                    preferences.edit().putString(key, value).apply();
+                }
+
+                @Override
+                public boolean getBoolean(String key, boolean defaultValue) {
+                    return preferences.getBoolean(key, defaultValue);
+                }
+
+                @Override
+                public void putBoolean(String key, boolean defaultValue) {
+                    preferences.edit().putBoolean(key, defaultValue).apply();
+                }
+
+                @Override
+                public void remove(String key) {
+                    preferences.edit().remove(key).apply();
+                }
+            };
+            fastAuthClient = FastAuthProviderFactory.create(store, nativeHttpTransport());
+        }
+    }
+
+    private AcademicHttpHelper.CookieSink nativeCookieSink() {
+        return new AcademicHttpHelper.CookieSink() {
+            @Override
+            public String getCookie(String url) {
+                if (url == null || url.isEmpty()) return "";
+                String val = cookieManager.getCookie(url);
+                return val == null ? "" : val;
+            }
+
+            @Override
+            public void setCookie(String url, String cookieValue) {
+                if (url == null || url.isEmpty() || cookieValue == null || cookieValue.isEmpty()) return;
+                cookieManager.setCookie(url, cookieValue);
+            }
+
+            @Override
+            public void flush() {
+                if (android.os.Looper.myLooper() == android.os.Looper.getMainLooper()) {
+                    scheduleDebouncedCookieFlush();
+                } else {
+                    cookieManager.flush();
+                }
+            }
+        };
+    }
+
+    private AcademicHttpHelper.HttpTransport nativeHttpTransport() {
+        return (reqMethod, urlText, reqHeaders, reqBody, timeoutMs) -> {
+            HttpURLConnection connection = null;
+            try {
+                URL url = new URL(urlText);
+                connection = (HttpURLConnection) url.openConnection();
+                connection.setRequestMethod(reqMethod == null || reqMethod.isEmpty() ? "GET" : reqMethod);
+                connection.setConnectTimeout(timeoutMs > 0 ? timeoutMs : 12000);
+                connection.setReadTimeout(timeoutMs > 0 ? timeoutMs : 12000);
+                connection.setInstanceFollowRedirects(false);
+                connection.setUseCaches(false);
+                connection.setDoInput(true);
+                boolean hasAcceptEncoding = false;
+                if (reqHeaders != null) {
+                    for (Map.Entry<String, String> entry : reqHeaders.entrySet()) {
+                        String key = entry.getKey();
+                        String value = entry.getValue();
+                        if (key != null && value != null) {
+                            if ("accept-encoding".equalsIgnoreCase(key)) hasAcceptEncoding = true;
+                            connection.setRequestProperty(key, value);
+                        }
+                    }
+                }
+                if (!hasAcceptEncoding) {
+                    connection.setRequestProperty("Accept-Encoding", "gzip, deflate");
+                }
+                if (!"GET".equalsIgnoreCase(connection.getRequestMethod()) && reqBody != null && !reqBody.isEmpty()) {
+                    connection.setDoOutput(true);
+                    byte[] bytes = reqBody.getBytes(StandardCharsets.UTF_8);
+                    connection.setFixedLengthStreamingMode(bytes.length);
+                    try (OutputStream output = connection.getOutputStream()) {
+                        output.write(bytes);
+                    }
+                }
+                int status = connection.getResponseCode();
+                Map<String, List<String>> respHeaders = connection.getHeaderFields();
+                InputStream stream = status >= 400 ? connection.getErrorStream() : connection.getInputStream();
+                String respBody = readResponseLimited(wrapDecodedStream(connection, stream), 2 * 1024 * 1024);
+                URL finalUrl = connection.getURL();
+                return new AcademicHttpHelper.HttpResponse(
+                        status,
+                        finalUrl == null ? urlText : finalUrl.toString(),
+                        respHeaders,
+                        respBody
+                );
+            } finally {
+                if (connection != null) {
+                    try {
+                        connection.disconnect();
+                    } catch (Exception ignored) { /* ignore cleanup errors */ }
+                }
+            }
+        };
+    }
+
+    private boolean hasCastgcCookieForRenewal() {
+        String passCookie = cookieManager.getCookie("https://pass.neu.edu.cn/tpass/");
+        String rootCookie = cookieManager.getCookie("https://neu.edu.cn/");
+        return (passCookie != null && passCookie.contains("CASTGC="))
+                || (rootCookie != null && rootCookie.contains("CASTGC="));
     }
 
     private String safeErrorMessage(Throwable error) {
@@ -2226,6 +3451,40 @@ public class MainActivity extends Activity {
         return directory;
     }
 
+    private static String sha256Hex(String value) {
+        try {
+            byte[] digest = MessageDigest.getInstance("SHA-256")
+                    .digest(value.getBytes(StandardCharsets.UTF_8));
+            char[] chars = new char[digest.length * 2];
+            for (int i = 0; i < digest.length; i++) {
+                int v = digest[i] & 0xff;
+                chars[i * 2] = HEX_DIGITS[v >>> 4];
+                chars[i * 2 + 1] = HEX_DIGITS[v & 0x0f];
+            }
+            return new String(chars);
+        } catch (Exception ignored) {
+            return Integer.toHexString(value.hashCode());
+        }
+    }
+
+    private static boolean exceedsUtf8Bytes(String text, int maxBytes) {
+        if (text == null) return false;
+        int len = text.length();
+        if (len * 3L <= maxBytes) return false;
+        int bytes = 0;
+        for (int i = 0; i < len; i++) {
+            char c = text.charAt(i);
+            if (c < 0x80) bytes += 1;
+            else if (c < 0x800) bytes += 2;
+            else if (Character.isHighSurrogate(c) && i + 1 < len && Character.isLowSurrogate(text.charAt(i + 1))) {
+                bytes += 4;
+                i++;
+            } else bytes += 3;
+            if (bytes > maxBytes) return true;
+        }
+        return false;
+    }
+
     private String personalCacheKey(String payload) {
         String studentId = "";
         try {
@@ -2233,16 +3492,7 @@ public class MainActivity extends Activity {
         } catch (Exception ignored) {
             // 页面只会提交 JSON 缓存；格式错误时使用不可复用的兜底键。
         }
-        if (studentId.isEmpty()) return "";
-        try {
-            byte[] digest = MessageDigest.getInstance("SHA-256")
-                    .digest(studentId.getBytes(StandardCharsets.UTF_8));
-            StringBuilder key = new StringBuilder(digest.length * 2);
-            for (byte value : digest) key.append(String.format("%02x", value & 0xff));
-            return key.toString();
-        } catch (Exception ignored) {
-            return Integer.toHexString(studentId.hashCode());
-        }
+        return studentId.isEmpty() ? "" : sha256Hex(studentId);
     }
 
     private File personalCacheFile(String key) {
@@ -2267,7 +3517,7 @@ public class MainActivity extends Activity {
         // transactional store; never delete the prior cache before committing.
         synchronized (personalCacheIoLock) {
             try {
-                if (payload == null || payload.getBytes(StandardCharsets.UTF_8).length > PERSONAL_CACHE_MAX_BYTES) return;
+                if (payload == null || exceedsUtf8Bytes(payload, PERSONAL_CACHE_MAX_BYTES)) return;
                 JSONObject value = new JSONObject(payload);
                 value.put("schema", "zhizhang-personal-cache/v3");
                 cacheStore().save(personalCacheKey(payload), value);
@@ -2285,7 +3535,8 @@ public class MainActivity extends Activity {
     }
 
     private String cacheProfileForStudent(String student) {
-        return personalCacheKey("{\"studentId\":" + JSONObject.quote(student == null ? "" : student.trim()) + "}");
+        String normalized = student == null ? "" : student.trim();
+        return normalized.isEmpty() ? "" : sha256Hex(normalized);
     }
 
     private String beginPersonalCacheRead(String student) {
@@ -2298,22 +3549,28 @@ public class MainActivity extends Activity {
                 // briefly display the previous account's cache at cold start.
                 if (expected.isEmpty()) expected = loadBuiltInCredentials().username.trim();
                 String profile = expected.isEmpty() ? cacheStore().lastProfile() : cacheProfileForStudent(expected);
-                String payload = profile.isEmpty() ? "" : cacheStore().load(profile);
+                PersonalCacheStore.LoadedCache loaded = profile.isEmpty()
+                        ? new PersonalCacheStore.LoadedCache("", "")
+                        : cacheStore().loadWithStudentId(profile);
+                String payload = loaded.payload;
+                String loadedStudentId = loaded.studentId;
                 if (payload.isEmpty()) {
                     String legacyKey = profile.isEmpty() && preferences != null
                             ? preferences.getString(PERSONAL_CACHE_LAST_KEY, "") : profile;
                     if (!legacyKey.isEmpty() && personalCacheFile(legacyKey).isFile()) {
                         try (InputStream input = new java.io.FileInputStream(personalCacheFile(legacyKey))) {
                             payload = readResponse(input);
+                            if (!payload.isEmpty()) {
+                                loadedStudentId = new JSONObject(payload).optString("studentId");
+                            }
                         }
                     }
                 }
                 if (!payload.isEmpty()) {
-                    JSONObject value = new JSONObject(payload);
-                    if (!expected.isEmpty() && !expected.equals(value.optString("studentId"))) {
+                    if (!expected.isEmpty() && !expected.equals(loadedStudentId)) {
                         return cacheReply(false, "缓存账号不匹配，未加载其他账号的数据");
                     }
-                    if (payload.getBytes(StandardCharsets.UTF_8).length > PERSONAL_CACHE_MAX_BYTES) {
+                    if (exceedsUtf8Bytes(payload, PERSONAL_CACHE_MAX_BYTES)) {
                         return cacheReply(false, "缓存超过读取上限，已保留磁盘数据");
                     }
                 }
@@ -2335,7 +3592,7 @@ public class MainActivity extends Activity {
                     return cacheReply(false, "缓存传输不完整，原缓存已保留");
                 }
                 String text = personalCacheWriteBuffer.toString();
-                if (text.getBytes(StandardCharsets.UTF_8).length > PERSONAL_CACHE_MAX_BYTES) {
+                if (exceedsUtf8Bytes(text, PERSONAL_CACHE_MAX_BYTES)) {
                     return cacheReply(false, "缓存超过保存上限，原缓存已保留");
                 }
                 JSONObject value = new JSONObject(text);
@@ -2370,15 +3627,7 @@ public class MainActivity extends Activity {
     private String localScheduleKeyForProfile(String profileKey) {
         String value = profileKey == null ? "" : profileKey.trim();
         if (value.isEmpty()) value = "anonymous";
-        try {
-            byte[] digest = MessageDigest.getInstance("SHA-256")
-                    .digest(value.getBytes(StandardCharsets.UTF_8));
-            StringBuilder key = new StringBuilder(digest.length * 2);
-            for (byte item : digest) key.append(String.format("%02x", item & 0xff));
-            return key.toString();
-        } catch (Exception ignored) {
-            return Integer.toHexString(value.hashCode());
-        }
+        return sha256Hex(value);
     }
 
     private String localScheduleKey(String payload) {
@@ -2436,10 +3685,20 @@ public class MainActivity extends Activity {
             String last = preferences.getString(LOCAL_SCHEDULE_LAST_KEY, "");
             if (!last.isEmpty()) key = last;
         }
+        synchronized (localScheduleCacheLock) {
+            if (key.equals(cachedLocalScheduleKey) && cachedLocalSchedulePayload != null) {
+                return cachedLocalSchedulePayload;
+            }
+        }
         File file = localScheduleFile(key);
         if (!file.isFile()) return "";
         try (InputStream input = new java.io.FileInputStream(file)) {
-            return readResponse(input);
+            String loaded = readResponse(input);
+            synchronized (localScheduleCacheLock) {
+                cachedLocalScheduleKey = key;
+                cachedLocalSchedulePayload = loaded;
+            }
+            return loaded;
         } catch (Exception ignored) {
             return "";
         }
@@ -2454,10 +3713,11 @@ public class MainActivity extends Activity {
         File directory = localScheduleDirectory();
         File target = localScheduleFile(key);
         File temporary = new File(directory, key + ".tmp");
-        try (FileOutputStream output = new FileOutputStream(temporary)) {
+        try (FileOutputStream fileOutput = new FileOutputStream(temporary);
+             BufferedOutputStream output = new BufferedOutputStream(fileOutput, 32768)) {
             output.write(bytes);
             output.flush();
-            output.getFD().sync();
+            fileOutput.getFD().sync();
         } catch (Exception ignored) {
             temporary.delete();
             return false;
@@ -2465,6 +3725,10 @@ public class MainActivity extends Activity {
         if (!replaceLocalScheduleFile(temporary, target)) {
             temporary.delete();
             return false;
+        }
+        synchronized (localScheduleCacheLock) {
+            cachedLocalScheduleKey = key;
+            cachedLocalSchedulePayload = payload;
         }
         preferences.edit().putString(LOCAL_SCHEDULE_LAST_KEY, key).apply();
         return true;
@@ -2476,6 +3740,12 @@ public class MainActivity extends Activity {
         String key = normalized.isEmpty()
                 ? preferences.getString(LOCAL_SCHEDULE_LAST_KEY, "")
                 : localScheduleKeyForProfile(normalized);
+        synchronized (localScheduleCacheLock) {
+            if (key.equals(cachedLocalScheduleKey)) {
+                cachedLocalScheduleKey = "";
+                cachedLocalSchedulePayload = "";
+            }
+        }
         if (!key.isEmpty()) localScheduleFile(key).delete();
         if (key.equals(preferences.getString(LOCAL_SCHEDULE_LAST_KEY, ""))) {
             preferences.edit().remove(LOCAL_SCHEDULE_LAST_KEY).apply();
@@ -2673,10 +3943,31 @@ public class MainActivity extends Activity {
             return;
         }
         networkExecutor.execute(() -> {
-            boolean campusReachable = probeAccessOriginReachable(
-                    CAMPUS_ACADEMIC_HTTPS + "/jwapp/sys/homeapp/api/home/currentUser.do", 2200)
-                    || probeAccessOriginReachable(
-                    CAMPUS_ACADEMIC_HTTP + "/jwapp/sys/homeapp/api/home/currentUser.do", 1800);
+            CountDownLatch latch = new CountDownLatch(2);
+            AtomicBoolean httpsReachable = new AtomicBoolean(false);
+            AtomicBoolean httpReachable = new AtomicBoolean(false);
+            networkExecutor.execute(() -> {
+                try {
+                    httpsReachable.set(probeAccessOriginReachable(
+                            CAMPUS_ACADEMIC_HTTPS + "/jwapp/sys/homeapp/api/home/currentUser.do", 1500));
+                } finally {
+                    latch.countDown();
+                }
+            });
+            networkExecutor.execute(() -> {
+                try {
+                    httpReachable.set(probeAccessOriginReachable(
+                            CAMPUS_ACADEMIC_HTTP + "/jwapp/sys/homeapp/api/home/currentUser.do", 1500));
+                } finally {
+                    latch.countDown();
+                }
+            });
+            try {
+                latch.await(1700L, TimeUnit.MILLISECONDS);
+            } catch (InterruptedException ignored) {
+                Thread.currentThread().interrupt();
+            }
+            boolean campusReachable = httpsReachable.get() || httpReachable.get();
             runOnUiThread(() -> applyResolvedAccessNetwork(
                     ACCESS_NETWORK_AUTO,
                     campusReachable ? ACCESS_NETWORK_CAMPUS : ACCESS_NETWORK_WEBVPN,
@@ -2696,7 +3987,7 @@ public class MainActivity extends Activity {
         accessNetworkResolved = normalizeAccessNetworkResolved(resolved);
         accessNetworkProbeDone = true;
         persistAccessNetworkPreference();
-        if (!accessNetworkResolved.equals(previous) && dashboardLoaded && ecodeWebView != null) {
+        if (!accessNetworkResolved.equals(previous) && dashboardLoaded && ecodeInitialLoadStarted && ecodeWebView != null) {
             ecodeWebView.stopLoading();
             ecodeWebView.loadUrl(ecodeUrl());
         }
@@ -2714,7 +4005,7 @@ public class MainActivity extends Activity {
 
     private void reloadAccessNetworkEndpoints() {
         runOnUiThread(() -> {
-            if (ecodeWebView != null && dashboardLoaded) {
+            if (dashboardLoaded && ecodeInitialLoadStarted && ecodeWebView != null) {
                 ecodeWebView.stopLoading();
                 ecodeWebView.loadUrl(ecodeUrl());
             }
@@ -2730,6 +4021,8 @@ public class MainActivity extends Activity {
         return "webvpn.neu.edu.cn".equals(normalized)
                 || "jwxt.neu.edu.cn".equals(normalized)
                 || CAMPUS_AUTH_HOST.equals(normalized)
+                || "personal.neu.edu.cn".equals(normalized)
+                || "so.neu.edu.cn".equals(normalized)
                 || "ecode.neu.edu.cn".equals(normalized);
     }
 
@@ -2750,6 +4043,62 @@ public class MainActivity extends Activity {
         } catch (Exception ignored) {
             return false;
         }
+    }
+
+    /**
+     * 仅允许请求中国大学 MOOC 的只读首页/列表/状态接口，绝不放行任何答题、保存或交卷接口。
+     */
+    private boolean isAllowedMoocRequestUrl(String urlText) {
+        if (urlText == null || urlText.isEmpty()) return false;
+        try {
+            URL url = new URL(urlText);
+            String protocol = url.getProtocol() == null ? "" : url.getProtocol().toLowerCase(java.util.Locale.ROOT);
+            String host = url.getHost() == null ? "" : url.getHost().toLowerCase(java.util.Locale.ROOT);
+            if (!"https".equals(protocol) || !"www.icourse163.org".equals(host)) return false;
+            String path = url.getPath() == null ? "" : url.getPath();
+            return MOOC_READ_ONLY_PATHS.contains(path) || path.matches("^/spoc/learn/[^/?#]+$");
+        } catch (Exception ignored) {
+            return false;
+        }
+    }
+
+    /**
+     * 仅允许在应用内打开中国大学 MOOC 首页或测验/作业列表页，禁止直接打开具体测验或作业作答链接。
+     */
+    private boolean isAllowedMoocOpenUrl(String urlText) {
+        if (urlText == null || urlText.isEmpty()) return false;
+        try {
+            URL url = new URL(urlText);
+            String protocol = url.getProtocol() == null ? "" : url.getProtocol().toLowerCase(java.util.Locale.ROOT);
+            String host = url.getHost() == null ? "" : url.getHost().toLowerCase(java.util.Locale.ROOT);
+            if (!"https".equals(protocol) || !"www.icourse163.org".equals(host)) return false;
+            String path = url.getPath() == null ? "" : url.getPath();
+            String ref = url.getRef() == null ? "" : url.getRef().toLowerCase(java.util.Locale.ROOT);
+            if (ref.matches("^/learn/(?:quiz|quizscore|hw|oj|exam).*")) return false;
+            String lowerPath = path.toLowerCase(java.util.Locale.ROOT);
+            if (lowerPath.contains("/quiz") || lowerPath.contains("/homework") || lowerPath.contains("/hw") || lowerPath.contains("/exam")) {
+                return false;
+            }
+            if ("/".equals(path) || "/home.htm".equals(path) || "/member/login.htm".equals(path)) return true;
+            if (path.matches("^/mooc/learn/[^/?#]+/assessments$")) return true;
+            return path.matches("^/(?:spoc/)?learn/[^/?#]+$") && (ref.isEmpty() || "/learn/testlist".equals(ref));
+        } catch (Exception ignored) {
+            return false;
+        }
+    }
+
+    private String extractCookieValue(String cookieHeader, String targetName) {
+        if (cookieHeader == null || cookieHeader.isEmpty() || targetName == null || targetName.isEmpty()) return "";
+        String[] parts = cookieHeader.split(";");
+        for (String part : parts) {
+            int eq = part.indexOf('=');
+            if (eq <= 0) continue;
+            String name = part.substring(0, eq).trim();
+            if (targetName.equals(name)) {
+                return part.substring(eq + 1).trim();
+            }
+        }
+        return "";
     }
 
     private boolean isPortalPageUrl(String url) {
@@ -3047,14 +4396,30 @@ public class MainActivity extends Activity {
     private void applyPortalLoginChrome() {
         if (loginMethodBar != null) {
             setLoginChromeVisible(true);
+            boolean dark = isDarkMode();
             for (int index = 0; index < loginMethodBar.getChildCount(); index += 1) {
                 View child = loginMethodBar.getChildAt(index);
                 if (!(child instanceof Button)) continue;
                 boolean selected = loginMethodForCurrentPortal.equals(String.valueOf(child.getTag()));
                 ((Button) child).setTextColor(selected ? getColor(R.color.native_text_primary) : getColor(R.color.native_text_secondary));
                 ((Button) child).setTypeface(null, selected ? android.graphics.Typeface.BOLD : android.graphics.Typeface.NORMAL);
-                child.setBackground(selected ? loginGlassBackground(18) : roundBackground(Color.TRANSPARENT, 18));
-                child.setElevation(selected ? dp(1) : 0);
+                if (selected) {
+                    GradientDrawable pill = roundBackground(
+                            getColor(dark ? R.color.native_surface_subtle : R.color.native_surface), 12);
+                    pill.setStroke(
+                            Math.max(1, dp(1)),
+                            dark
+                                    ? withAlpha(getColor(R.color.native_text_primary), 28)
+                                    : getColor(R.color.native_border));
+                    child.setBackground(pill);
+                } else {
+                    child.setBackground(hairlineButtonRipple(
+                            Color.TRANSPARENT,
+                            withAlpha(getColor(R.color.native_text_primary), 20),
+                            12,
+                            false));
+                }
+                child.setElevation(selected && !dark ? dp(1) : 0f);
             }
         }
         boolean builtIn = LOGIN_METHOD_BUILT_IN.equals(loginMethodForCurrentPortal);
@@ -3089,7 +4454,7 @@ public class MainActivity extends Activity {
         }
         if (nativeBuiltIn && builtInLoginStatus != null && !lastAcademicLoginError.isEmpty()) {
             builtInLoginStatus.setText(lastAcademicLoginError);
-            builtInLoginStatus.setTextColor(getColor(R.color.native_error));
+            applyBuiltInStatusStyle(true);
         }
     }
 
@@ -3103,7 +4468,10 @@ public class MainActivity extends Activity {
                     builtInPasswordInput == null ? "" : builtInPasswordInput.getText().toString()
             );
         }
-        if (!credentials.isComplete()) {
+        ensureFastAuthClient();
+        final boolean hasRenewalHint = background
+                && ((fastAuthClient != null && !fastAuthClient.getSavedTicket().isEmpty()) || hasCastgcCookieForRenewal());
+        if (!credentials.isComplete() && !hasRenewalHint) {
             if (!background || loginDiagnosticStartedAt <= 0L) {
                 beginLoginDiagnostics(background, false);
             }
@@ -3114,12 +4482,13 @@ public class MainActivity extends Activity {
         final long operationId = ++loginOperationSequence;
         activeLoginOperationId = operationId;
         sessionEpoch += 1L;
-        pendingBuiltInUsername = credentials.username.trim();
-        pendingBuiltInPassword = credentials.password;
+        pendingBuiltInUsername = credentials.username == null ? "" : credentials.username.trim();
+        pendingBuiltInPassword = credentials.password == null ? "" : credentials.password;
         backgroundLoginInProgress = background;
         builtInLoginSubmissionPending = true;
         builtInLoginAwaitingPage = true;
         builtInLoginChallengeVisible = false;
+        builtInOfficialSmsMode = false;
         builtInInteractiveChallengeVisible = false;
         builtInLoginInspectionAttempts = 0;
         builtInLoginPortalProbeAttempts = 0;
@@ -3129,25 +4498,328 @@ public class MainActivity extends Activity {
         builtInLoginPortalProbeScheduled = false;
         builtInLoginSessionProbeInProgress = false;
         if (!background) backgroundLoginForEcode = false;
-        beginLoginDiagnostics(background, true);
+        beginLoginDiagnostics(background, credentials.isComplete());
         recordLoginDiagnostic(
                 "credentials",
-                "已准备提交账号密码；reason="
+                "已准备启动双引擎登录；reason="
                         + sanitizeDiagnosticText(backgroundLoginForEcode ? "E码通会话失效" : pendingAcademicFailureReason)
+                        + " fastAuth=" + (fastAuthClient != null)
+                        + " renewalHint=" + hasRenewalHint
         );
         if (!background) {
             showBuiltInChallenge(false);
-            setBuiltInLoginStatus("正在连接学校统一身份认证…", false);
+            setBuiltInLoginStatus("正在连接学校统一认证…", false);
             setBuiltInLoginBusy(true);
             backgroundLoginForEcode = false;
             pendingEcodeLoginUrl = "";
         } else {
             if (backgroundLoginForEcode) {
-                setEcodeProgress("登录状态已失效，正在后台使用本机加密凭据重新登录…");
+                setEcodeProgress("登录状态已失效，正在后台尝试票据续约与重新登录…");
             } else {
-                notifyDashboardLoginStatus("retrying", "登录状态已失效，正在后台使用本机加密凭据重新登录…");
+                notifyDashboardLoginStatus("retrying", "登录状态已失效，正在后台尝试票据续约与重新登录…");
             }
         }
+        if (fastAuthClient != null) {
+            final String usernameCopy = pendingBuiltInUsername;
+            final String passwordCopy = pendingBuiltInPassword;
+            final boolean isCampus = isCampusAccess();
+            final String rootUrl = academicRootUrl();
+            final boolean isForEcode = backgroundLoginForEcode;
+            networkExecutor.execute(() -> {
+                if (background) {
+                    runBackgroundOfficialLogin(operationId, usernameCopy, passwordCopy, isCampus, rootUrl, isForEcode);
+                } else {
+                    runForegroundOfficialLogin(operationId, usernameCopy, passwordCopy, isCampus, rootUrl);
+                }
+            });
+            return;
+        }
+        startWebViewBuiltInLogin(operationId, background);
+    }
+
+    private boolean resolveCurrentAccessNetworkSyncIfAuto() {
+        if (!ACCESS_NETWORK_AUTO.equals(accessNetworkMode)) return isCampusAccess();
+        boolean httpsReachable = probeAccessOriginReachable(
+                CAMPUS_ACADEMIC_HTTPS + "/jwapp/sys/homeapp/api/home/currentUser.do", 1500);
+        boolean httpReachable = !httpsReachable && probeAccessOriginReachable(
+                CAMPUS_ACADEMIC_HTTP + "/jwapp/sys/homeapp/api/home/currentUser.do", 1500);
+        String nextResolved = (httpsReachable || httpReachable)
+                ? ACCESS_NETWORK_CAMPUS
+                : ACCESS_NETWORK_WEBVPN;
+        runOnUiThread(() -> applyResolvedAccessNetwork(ACCESS_NETWORK_AUTO, nextResolved, true));
+        return ACCESS_NETWORK_CAMPUS.equals(nextResolved);
+    }
+
+    private boolean verifyOfficialSessionBootstrap(boolean campusMode, String rootUrl, boolean isForEcode) {
+        if (isForEcode) {
+            // 为 E 码通写入的 9/7 条 Cookie 需要靠一次 WebVPN / E 码通握手换取票据。
+            if (!campusMode) {
+                try {
+                    Map<String, String> headers = new LinkedHashMap<>();
+                    headers.put("User-Agent", academicRequestUserAgent());
+                    headers.put("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8");
+                    AcademicHttpHelper.followRedirects(
+                            nativeHttpTransport(),
+                            nativeCookieSink(),
+                            this::isAllowedNativeRequestUrl,
+                            "https://webvpn.neu.edu.cn/login?cas_login=true",
+                            "GET",
+                            "",
+                            headers,
+                            10000,
+                            10
+                    );
+                } catch (Exception ignored) { /* 后续会按现有 Probe 继续检查 */ }
+            }
+            return true;
+        }
+        AcademicHttpHelper.bootstrapAcademicSession(
+                nativeHttpTransport(),
+                nativeCookieSink(),
+                this::isAllowedNativeRequestUrl,
+                campusMode,
+                rootUrl,
+                10000,
+                academicRequestUserAgent()
+        );
+        AcademicProbeResult probe = probeAcademicEndpoint(
+                rootUrl + "/jwapp/sys/homeapp/api/home/currentUser.do",
+                4500
+        );
+        if (probe.kind == AcademicProbeResult.UNKNOWN) {
+            probe = probeAcademicEndpoint(
+                    rootUrl + "/jwapp/sys/homeapp/api/home/kb/xnxq.do",
+                    4500
+            );
+        }
+        if (probe.kind == AcademicProbeResult.HEALTHY) {
+            return true;
+        }
+        // 旧 WebVPN / 教务会话 Cookie 过期时可能拦截换票跳转，清掉过期会话 Cookie 后重注会话 Cookie 再试一次。
+        AcademicHttpHelper.clearStaleAcademicSessionCookies(nativeCookieSink());
+        if (fastAuthClient != null) {
+            fastAuthClient.applySessionCookies(nativeCookieSink(), true);
+        }
+        AcademicHttpHelper.bootstrapAcademicSession(
+                nativeHttpTransport(),
+                nativeCookieSink(),
+                this::isAllowedNativeRequestUrl,
+                campusMode,
+                rootUrl,
+                10000,
+                academicRequestUserAgent()
+        );
+        probe = probeAcademicEndpoint(
+                rootUrl + "/jwapp/sys/homeapp/api/home/currentUser.do",
+                4500
+        );
+        if (probe.kind == AcademicProbeResult.UNKNOWN) {
+            probe = probeAcademicEndpoint(
+                    rootUrl + "/jwapp/sys/homeapp/api/home/kb/xnxq.do",
+                    4500
+            );
+        }
+        return probe.kind == AcademicProbeResult.HEALTHY;
+    }
+
+    private void runForegroundOfficialLogin(long operationId, String username, String password,
+                                            boolean campusMode, String rootUrl) {
+        if (!isCurrentLoginOperation(operationId) || fastAuthClient == null) return;
+        AcademicHttpHelper.FastAuthResult res = fastAuthClient.loginWithPassword(username, password);
+        if (!isCurrentLoginOperation(operationId)) return;
+
+        if (res.isSuccess()) {
+            recordLoginDiagnostic("fast-auth", "login=ok ticketPresent=" + res.ticketPresent);
+            fastAuthClient.applySessionCookies(nativeCookieSink(), true);
+            if (verifyOfficialSessionBootstrap(campusMode, rootUrl, false)) {
+                recordLoginDiagnostic("fast-auth", "bootstrap=healthy mode=direct");
+                runOnUiThread(() -> {
+                    if (isCurrentLoginOperation(operationId)) finishBuiltInLoginSuccess(operationId);
+                });
+                return;
+            }
+            recordLoginDiagnostic("fast-auth", "bootstrap=incomplete fallback=webview-with-cookies");
+            runOnUiThread(() -> {
+                if (isCurrentLoginOperation(operationId)) startWebViewBuiltInLogin(operationId, false);
+            });
+            return;
+        }
+
+        if (res.isSmsRequired()) {
+            String tempToken = res.tempToken;
+            fastAuthClient.setTempToken(tempToken);
+            recordLoginDiagnostic("fast-auth", "smsRequired=true tempTokenPresent=" + !tempToken.isEmpty());
+            runOnUiThread(() -> {
+                if (!isCurrentLoginOperation(operationId)) return;
+                builtInOfficialSmsMode = true;
+                builtInLoginChallengeVisible = true;
+                showBuiltInChallenge(true);
+                setBuiltInLoginBusy(false);
+                setBuiltInLoginStatus("当前设备需要短信验证，请点击「获取验证码」并输入收到的短信验证码。", false);
+            });
+            return;
+        }
+
+        if (res.isCredentialError()) {
+            recordLoginDiagnostic("fast-auth", "credential-error=" + sanitizeDiagnosticText(res.message));
+            runOnUiThread(() -> {
+                if (isCurrentLoginOperation(operationId)) finishBuiltInLoginFailure(res.message, false);
+            });
+            return;
+        }
+
+        recordLoginDiagnostic(
+                "fast-auth",
+                "fallback status=" + res.httpStatus
+                        + " code=" + sanitizeDiagnosticText(res.code)
+                        + " e=" + sanitizeDiagnosticText(res.errorFlag)
+                        + " msg=" + sanitizeDiagnosticText(res.message)
+        );
+        runOnUiThread(() -> {
+            if (isCurrentLoginOperation(operationId)) startWebViewBuiltInLogin(operationId, false);
+        });
+    }
+
+    private void runBackgroundOfficialLogin(long operationId, String username, String password,
+                                            boolean campusMode, String rootUrl, boolean isForEcode) {
+        if (!isCurrentLoginOperation(operationId) || fastAuthClient == null) return;
+        boolean effectiveCampus = campusMode;
+        String effectiveRootUrl = rootUrl;
+
+        // Tier 1: 免密票据续约或现有统一认证票据跨站换票
+        String savedTicket = fastAuthClient.getSavedTicket();
+        if (!savedTicket.isEmpty()) {
+            notifyDashboardLoginProgress("connecting", "正在通过票据无感续约会话…");
+            AcademicHttpHelper.FastAuthResult checkRes = fastAuthClient.renewSession(savedTicket);
+            if (!isCurrentLoginOperation(operationId)) return;
+            if (checkRes.isSuccess()) {
+                fastAuthClient.applySessionCookies(nativeCookieSink(), true);
+                boolean tier1Healthy = verifyOfficialSessionBootstrap(effectiveCampus, effectiveRootUrl, isForEcode);
+                if (!tier1Healthy && !isForEcode && ACCESS_NETWORK_AUTO.equals(accessNetworkMode)) {
+                    boolean latestCampus = resolveCurrentAccessNetworkSyncIfAuto();
+                    if (latestCampus != effectiveCampus) {
+                        effectiveCampus = latestCampus;
+                        effectiveRootUrl = latestCampus ? CAMPUS_ACADEMIC_HTTPS : PORTAL_URL;
+                        tier1Healthy = verifyOfficialSessionBootstrap(effectiveCampus, effectiveRootUrl, false);
+                    }
+                }
+                if (tier1Healthy) {
+                    recordLoginDiagnostic("fast-auth-bg", "tier1-renew=ok healthy=true");
+                    runOnUiThread(() -> {
+                        if (isCurrentLoginOperation(operationId)) finishBuiltInLoginSuccess(operationId, !isForEcode);
+                    });
+                    return;
+                }
+            }
+            recordLoginDiagnostic(
+                    "fast-auth-bg",
+                    "tier1-miss code=" + sanitizeDiagnosticText(checkRes.code)
+                            + " e=" + sanitizeDiagnosticText(checkRes.errorFlag)
+            );
+        } else if (hasCastgcCookieForRenewal()) {
+            notifyDashboardLoginProgress("connecting", "正在尝试复用统一认证票据恢复会话…");
+            if (verifyOfficialSessionBootstrap(effectiveCampus, effectiveRootUrl, isForEcode)) {
+                recordLoginDiagnostic("fast-auth-bg", "tier1-bootstrap=healthy");
+                runOnUiThread(() -> {
+                    if (isCurrentLoginOperation(operationId)) finishBuiltInLoginSuccess(operationId, !isForEcode);
+                });
+                return;
+            }
+        }
+
+        if (!isCurrentLoginOperation(operationId)) return;
+        if (username.isEmpty() || password.isEmpty()) {
+            runOnUiThread(() -> {
+                if (isCurrentLoginOperation(operationId)) {
+                    finishBuiltInLoginFailure("票据续约未成功，且本机没有可用于后台重登的加密凭据。", true);
+                }
+            });
+            return;
+        }
+
+        // Tier 2: 使用 Keystore 加密凭据在后台重登（遇到瞬时网络/5xx抖动自动重试一次）
+        notifyDashboardLoginProgress("authenticating", "正在使用已保存凭据后台重登…");
+        AcademicHttpHelper.FastAuthResult commitRes = fastAuthClient.loginWithPassword(username, password);
+        if (!isCurrentLoginOperation(operationId)) return;
+        if (!commitRes.isSuccess() && !commitRes.isSmsRequired() && !commitRes.isCredentialError()
+                && (commitRes.transportError || commitRes.httpStatus <= 0 || commitRes.httpStatus >= 500)) {
+            recordLoginDiagnostic(
+                    "fast-auth-bg",
+                    "tier2-retry status=" + commitRes.httpStatus + " msg=" + sanitizeDiagnosticText(commitRes.message)
+            );
+            try {
+                Thread.sleep(OFFICIAL_COMMIT_RETRY_DELAY_MS);
+            } catch (InterruptedException ignored) {
+                Thread.currentThread().interrupt();
+                return;
+            }
+            if (!isCurrentLoginOperation(operationId)) return;
+            commitRes = fastAuthClient.loginWithPassword(username, password);
+            if (!isCurrentLoginOperation(operationId)) return;
+        }
+
+        if (commitRes.isSuccess()) {
+            recordLoginDiagnostic("fast-auth-bg", "tier2-login=ok ticketPresent=" + commitRes.ticketPresent);
+            fastAuthClient.applySessionCookies(nativeCookieSink(), true);
+            boolean tier2Healthy = verifyOfficialSessionBootstrap(effectiveCampus, effectiveRootUrl, isForEcode);
+            if (!tier2Healthy && !isForEcode && ACCESS_NETWORK_AUTO.equals(accessNetworkMode)) {
+                boolean latestCampus = resolveCurrentAccessNetworkSyncIfAuto();
+                if (latestCampus != effectiveCampus) {
+                    effectiveCampus = latestCampus;
+                    effectiveRootUrl = latestCampus ? CAMPUS_ACADEMIC_HTTPS : PORTAL_URL;
+                    tier2Healthy = verifyOfficialSessionBootstrap(effectiveCampus, effectiveRootUrl, false);
+                }
+            }
+            if (tier2Healthy) {
+                recordLoginDiagnostic("fast-auth-bg", "tier2-bootstrap=healthy");
+                runOnUiThread(() -> {
+                    if (isCurrentLoginOperation(operationId)) finishBuiltInLoginSuccess(operationId, !isForEcode);
+                });
+                return;
+            }
+        } else if (commitRes.isSmsRequired()) {
+            fastAuthClient.setTempToken(commitRes.tempToken);
+            recordLoginDiagnostic("fast-auth-bg", "tier2-smsRequired=true");
+            notifyDashboardLoginProgress("waiting", "当前设备需要短信验证码验证，请手动登录完成验证。");
+            runOnUiThread(() -> {
+                if (isCurrentLoginOperation(operationId)) {
+                    backgroundLoginFailureRequiresManualAction = true;
+                    finishBuiltInLoginFailure("当前设备需要短信验证码验证，请点击手动登录完成验证。", true);
+                }
+            });
+            return;
+        } else if (commitRes.isCredentialError()) {
+            fastAuthClient.clearSession();
+            recordLoginDiagnostic("fast-auth-bg", "tier2-credential-error=" + sanitizeDiagnosticText(commitRes.message));
+            final String credErrorMessage = commitRes.message;
+            runOnUiThread(() -> {
+                if (isCurrentLoginOperation(operationId)) {
+                    backgroundLoginFailureRequiresManualAction = true;
+                    finishBuiltInLoginFailure(credErrorMessage, true);
+                }
+            });
+            return;
+        }
+
+        // Tier 3: 平滑兜底至学校官方 CAS WebView 登录通道
+        recordLoginDiagnostic(
+                "fast-auth-bg",
+                "tier3-fallback=webview code=" + sanitizeDiagnosticText(commitRes.code)
+                        + " e=" + sanitizeDiagnosticText(commitRes.errorFlag)
+                        + " msg=" + sanitizeDiagnosticText(commitRes.message)
+        );
+        runOnUiThread(() -> {
+            if (isCurrentLoginOperation(operationId)) startWebViewBuiltInLogin(operationId, true);
+        });
+    }
+
+    private void startWebViewBuiltInLogin(final long operationId, final boolean background) {
+        if (!isCurrentLoginOperation(operationId)) return;
+        if (!background) {
+            setBuiltInLoginStatus("正在连接学校统一身份认证…", false);
+            setBuiltInLoginBusy(true);
+        }
+        ensurePortalUi();
         if (portalWebView == null) {
             finishBuiltInLoginFailure("内置登录失败：学校登录页面不可用。", background);
             return;
@@ -3208,7 +4880,7 @@ public class MainActivity extends Activity {
             return;
         }
         builtInLoginPortalProbeAttempts += 1;
-        cookieManager.flush();
+        scheduleDebouncedCookieFlush();
         String target = backgroundLoginForEcode
                 ? ecodeUrl()
                 : (builtInLoginPortalProbeAttempts == 1 ? academicHomeUrl() : academicHomeFallbackUrl());
@@ -3432,15 +5104,19 @@ public class MainActivity extends Activity {
                 + "['errormsg','errorMsg','errorMessage','errormsghide'].forEach(function(id){add(document.getElementById(id));});"
                 + "Array.prototype.slice.call(document.querySelectorAll('.layui-layer-content,.layui-layer-msg,[role=alert],.alert,.error,.error-msg,.login_box_title_notice')).forEach(add);"
                 + "Array.prototype.slice.call(document.querySelectorAll('body *')).forEach(function(n){if(n.children&&n.children.length)return;if(!visible(n))return;var t=text(n);if(t&&t.length<160&&/(密码错误|账号不存在|登录失败|不正确|锁定|过期|验证码错误|认证失败|不能为空|未找到|禁止)/.test(t))add(n);});"
+                + "var awaitingPage=" + Boolean.toString(builtInLoginAwaitingPage) + ";"
+                + "var passwordTabPresent=present(document.getElementById('password_login'));"
+                + "var credentialDomPresent=present(un)&&present(pd);"
+                + "var awaitingPasswordTab=awaitingPage&&!credentialInputs&&(passwordTabPresent||credentialDomPresent)&&!secondAuth&&!challenge&&!graphInput&&!graphImage&&!mobileFlow;"
                 + "var visibleText=text(document.body);"
                 + "var challengeText=/(图形验证码|图片验证码|验证码图片|安全验证|获取短信验证码|获取验证码|短信验证码|手机验证码|手机登录|当前设备需进行身份验证)/.test(visibleText);"
                 // 普通账密页可能同时展示“手机登录”说明或隐藏模板文字；
-                // 只要可见账号密码输入框仍在，就不能把这些提示误判成
-                // 当前必须人工完成的手机挑战。设备二次认证页用明确 ID 识别。
-                + "var interactiveChallenge=secondAuth||challenge||graphInput||graphImage||(mobileFlow&&!credentialInputs)||(challengeText&&!credentialInputs);"
+                // 只要可见账号密码输入框仍在，或处于默认二维码页签待切换至账号登录时，
+                // 就不能把页面上的“手机登录”文案误判成必须人工完成的挑战。
+                + "var interactiveChallenge=secondAuth||challenge||graphInput||graphImage||(mobileFlow&&!credentialInputs)||(challengeText&&!credentialInputs&&!awaitingPasswordTab);"
                 + "var hiddenError=text(document.getElementById('errormsghide'));"
                 + "var rsa=document.getElementById('rsa'),ul=document.getElementById('ul'),pl=document.getElementById('pl'),lt=document.getElementById('lt');"
-                + "return JSON.stringify({secondAuth:secondAuth,challenge:challenge,interactiveChallenge:interactiveChallenge,mobileFlow:mobileFlow,graphInput:graphInput,graphImage:graphImage,error:errors.join('；'),hiddenError:hiddenError,sendAvailable:visible(send),loginForm:Boolean(loginForm),credentialInputs:credentialInputs,rsaPresent:Boolean(rsa&&rsa.value),ulLength:ul&&ul.value?ul.value.length:0,plLength:pl&&pl.value?pl.value.length:0,ltPresent:Boolean(lt&&lt.value)});"
+                + "return JSON.stringify({secondAuth:secondAuth,challenge:challenge,interactiveChallenge:interactiveChallenge,awaitingPasswordTab:awaitingPasswordTab,mobileFlow:mobileFlow,graphInput:graphInput,graphImage:graphImage,error:errors.join('；'),hiddenError:hiddenError,sendAvailable:visible(send),loginForm:Boolean(loginForm),credentialInputs:credentialInputs,rsaPresent:Boolean(rsa&&rsa.value),ulLength:ul&&ul.value?ul.value.length:0,plLength:pl&&pl.value?pl.value.length:0,ltPresent:Boolean(lt&&lt.value)});"
                 + "})();";
         portalWebView.evaluateJavascript(script, value -> {
             if (!isCurrentLoginOperation(operationId)) return;
@@ -3450,6 +5126,7 @@ public class MainActivity extends Activity {
                 boolean secondAuth = result.optBoolean("secondAuth", false);
                 boolean challenge = result.optBoolean("challenge", false);
                 boolean interactiveChallenge = result.optBoolean("interactiveChallenge", false);
+                boolean awaitingPasswordTab = result.optBoolean("awaitingPasswordTab", false);
                 boolean loginForm = result.optBoolean("loginForm", false);
                 boolean credentialInputs = result.optBoolean("credentialInputs", false);
                 recordLoginDiagnostic(
@@ -3458,6 +5135,7 @@ public class MainActivity extends Activity {
                                 + " secondAuth=" + secondAuth
                                 + " challenge=" + challenge
                                 + " interactive=" + interactiveChallenge
+                                + " awaitingPasswordTab=" + awaitingPasswordTab
                                 + " mobile=" + result.optBoolean("mobileFlow", false)
                                 + " graphInput=" + result.optBoolean("graphInput", false)
                                 + " graphImage=" + result.optBoolean("graphImage", false)
@@ -3477,6 +5155,7 @@ public class MainActivity extends Activity {
                     // 不自动发送或重放验证码。
                     if (builtInInteractiveChallengeVisible) return;
                     if (backgroundLoginInProgress) {
+                        backgroundLoginFailureRequiresManualAction = true;
                         finishBuiltInLoginFailure(
                                 secondAuth || interactiveChallenge
                                         ? "后台自动登录需要人工完成图形验证码和短信验证。请点击手动登录完成验证，或改用原网页账密/二维码登录。"
@@ -3495,9 +5174,9 @@ public class MainActivity extends Activity {
                     );
                     return;
                 }
-                if (credentialInputs && builtInLoginAwaitingPage) {
-                    // 只有确认账号密码输入框存在时才提交；如果页面是会话
-                    // 失效后的直接手机/图形验证页，上面的分支已经把它交给用户。
+                if ((credentialInputs || awaitingPasswordTab) && builtInLoginAwaitingPage) {
+                    // 账号密码输入框可见或可从默认二维码页签切换过去时才注入提交；
+                    // 若是会话失效后的直接手机/图形验证页，上面的分支已经把它交给用户。
                     injectBuiltInCredentialsIntoSchoolPage(operationId);
                     return;
                 }
@@ -3628,6 +5307,7 @@ public class MainActivity extends Activity {
         boolean trustDevice = builtInTrustDeviceCheck == null || builtInTrustDeviceCheck.isChecked();
         recordLoginDiagnostic("interactive-challenge", "把认证页面交给用户完成图形/手机验证");
         runOnUiThread(() -> {
+            ensurePortalUi();
             if (!isCurrentLoginOperation(operationId)) return;
             showBuiltInChallenge(false);
             exitBackgroundLoginMode();
@@ -3725,7 +5405,7 @@ public class MainActivity extends Activity {
         }
         if (!background) setBuiltInLoginBusy(true);
         recordLoginDiagnostic(diagnosticPhase, "用当前 WebView Cookie 确认教务会话");
-        cookieManager.flush();
+        scheduleDebouncedCookieFlush();
         networkExecutor.execute(() -> {
             long deadline = System.currentTimeMillis() + ACADEMIC_PROBE_TOTAL_BUDGET_MS;
             AcademicProbeResult result = probeAcademicEndpoint(
@@ -3801,10 +5481,67 @@ public class MainActivity extends Activity {
         });
     }
 
+    private void stopOfficialSmsCooldown() {
+        if (officialSmsResendTimer != null) {
+            officialSmsResendTimer.cancel();
+            officialSmsResendTimer = null;
+        }
+    }
+
+    private void startOfficialSmsCooldown() {
+        stopOfficialSmsCooldown();
+        if (builtInCodeSendButton == null) return;
+        builtInCodeSendButton.setEnabled(false);
+        officialSmsResendTimer = new CountDownTimer(60000L, 1000L) {
+            @Override
+            public void onTick(long millisUntilFinished) {
+                if (builtInCodeSendButton != null) {
+                    builtInCodeSendButton.setText((millisUntilFinished / 1000L) + "s");
+                }
+            }
+
+            @Override
+            public void onFinish() {
+                if (builtInCodeSendButton != null) {
+                    builtInCodeSendButton.setEnabled(true);
+                    builtInCodeSendButton.setText("重新获取");
+                }
+                officialSmsResendTimer = null;
+            }
+        }.start();
+    }
+
     private void requestBuiltInSmsCode() {
-        if (portalWebView == null || !builtInLoginChallengeVisible || builtInInteractiveChallengeVisible) return;
+        if (!builtInLoginChallengeVisible || builtInInteractiveChallengeVisible) return;
         final long operationId = activeLoginOperationId;
         if (!isCurrentLoginOperation(operationId)) return;
+        if (builtInOfficialSmsMode && fastAuthClient != null) {
+            final String tempToken = fastAuthClient.getTempToken();
+            if (tempToken.isEmpty()) {
+                setBuiltInLoginStatus("短信验证临时令牌缺失，请重新点击登录。", true);
+                return;
+            }
+            builtInCodeSendButton.setEnabled(false);
+            builtInCodeSendButton.setText("发送中…");
+            networkExecutor.execute(() -> {
+                AcademicHttpHelper.FastAuthResult res = fastAuthClient.sendSmsCode(tempToken);
+                if (!isCurrentLoginOperation(operationId)) return;
+                runOnUiThread(() -> {
+                    if (!isCurrentLoginOperation(operationId)) return;
+                    if (!res.transportError && !res.parseError && ("0".equals(res.errorFlag) || res.isSuccess())) {
+                        setBuiltInLoginStatus("短信验证码已发送，请查看统一身份认证绑定的手机。", false);
+                        startOfficialSmsCooldown();
+                    } else {
+                        builtInCodeSendButton.setEnabled(true);
+                        builtInCodeSendButton.setText("重新获取");
+                        String errMsg = res.message.isEmpty() ? "发送短信验证码失败，可改用原网页账密登录。" : res.message;
+                        setBuiltInLoginStatus(errMsg, true);
+                    }
+                });
+            });
+            return;
+        }
+        if (portalWebView == null) return;
         builtInCodeSendButton.setEnabled(false);
         builtInCodeSendButton.setText("已请求");
         String script = "(function(){var send=document.getElementById('sendCode');"
@@ -3824,14 +5561,57 @@ public class MainActivity extends Activity {
         });
     }
 
+    private void submitOfficialSmsVerificationCode(final long operationId, final String code) {
+        ensureFastAuthClient();
+        if (fastAuthClient == null) {
+            finishBuiltInLoginFailure("短信验证初始化失败。", false);
+            return;
+        }
+        final String tempToken = fastAuthClient.getTempToken();
+        final boolean trustDevice = builtInTrustDeviceCheck == null || builtInTrustDeviceCheck.isChecked();
+        final boolean isCampus = isCampusAccess();
+        final String rootUrl = academicRootUrl();
+        setBuiltInLoginBusy(true);
+        setBuiltInLoginStatus("正在验证短信验证码并写入登录会话…", false);
+        networkExecutor.execute(() -> {
+            AcademicHttpHelper.FastAuthResult res = fastAuthClient.verifySmsCode(tempToken, code, trustDevice);
+            if (!isCurrentLoginOperation(operationId)) return;
+            if (res.isSuccess()) {
+                fastAuthClient.applySessionCookies(nativeCookieSink(), true);
+                if (verifyOfficialSessionBootstrap(isCampus, rootUrl, false)) {
+                    recordLoginDiagnostic("fast-sms", "verify=ok bootstrap=healthy");
+                    runOnUiThread(() -> {
+                        if (isCurrentLoginOperation(operationId)) finishBuiltInLoginSuccess(operationId);
+                    });
+                    return;
+                }
+                recordLoginDiagnostic("fast-sms", "verify=ok bootstrap=incomplete fallback=webview");
+                runOnUiThread(() -> {
+                    if (isCurrentLoginOperation(operationId)) startWebViewBuiltInLogin(operationId, false);
+                });
+                return;
+            }
+            recordLoginDiagnostic("fast-sms", "verify-error code=" + sanitizeDiagnosticText(res.code));
+            runOnUiThread(() -> {
+                if (!isCurrentLoginOperation(operationId)) return;
+                setBuiltInLoginBusy(false);
+                setBuiltInLoginStatus(res.message.isEmpty() ? "短信验证失败，请核对验证码后重试。" : res.message, true);
+            });
+        });
+    }
+
     private void submitBuiltInVerificationCode() {
         String code = builtInCodeInput == null ? "" : builtInCodeInput.getText().toString().trim();
         if (code.isEmpty()) {
             setBuiltInLoginStatus("请输入短信验证码。", true);
             return;
         }
-        if (portalWebView == null) return;
         final long operationId = activeLoginOperationId;
+        if (builtInOfficialSmsMode) {
+            submitOfficialSmsVerificationCode(operationId, code);
+            return;
+        }
+        if (portalWebView == null) return;
         setBuiltInLoginBusy(true);
         String script = "(function(){var code=document.getElementById('mcode'),save=document.getElementById('saveDevice'),button=document.getElementById('second_valid_ok');"
                 + "if(!code||!button)return JSON.stringify({ok:false,error:'学校二次认证输入框不可用'});"
@@ -3860,6 +5640,10 @@ public class MainActivity extends Activity {
     }
 
     private void showBuiltInChallenge(boolean visible) {
+        if (!visible) {
+            builtInOfficialSmsMode = false;
+            stopOfficialSmsCooldown();
+        }
         if (builtInCodeRow != null) builtInCodeRow.setVisibility(visible ? View.VISIBLE : View.GONE);
         if (!visible && builtInCodeInput != null) builtInCodeInput.setText("");
         if (builtInLoginButton != null) builtInLoginButton.setText(visible ? "验证并登录" : "登录");
@@ -3869,7 +5653,7 @@ public class MainActivity extends Activity {
         runOnUiThread(() -> {
             if (builtInLoginStatus == null) return;
             builtInLoginStatus.setText(message == null ? "" : message);
-            builtInLoginStatus.setTextColor(error ? getColor(R.color.native_error) : getColor(R.color.native_text_secondary));
+            applyBuiltInStatusStyle(error);
         });
     }
 
@@ -3879,6 +5663,10 @@ public class MainActivity extends Activity {
     }
 
     private void finishBuiltInLoginSuccess(long operationId) {
+        finishBuiltInLoginSuccess(operationId, false);
+    }
+
+    private void finishBuiltInLoginSuccess(long operationId, boolean alreadyVerified) {
         if (!isCurrentLoginOperation(operationId)) return;
         finishLoginDiagnosticsSuccess();
         boolean wasBackground = backgroundLoginInProgress;
@@ -3896,6 +5684,8 @@ public class MainActivity extends Activity {
         builtInLoginChallengeVisible = false;
         builtInInteractiveChallengeVisible = false;
         builtInMobileLoginMode = false;
+        builtInOfficialSmsMode = false;
+        stopOfficialSmsCooldown();
         backgroundLoginInProgress = false;
         builtInLoginPortalProbeScheduled = false;
         builtInLoginSessionProbeInProgress = false;
@@ -3903,6 +5693,9 @@ public class MainActivity extends Activity {
         academicCasTicketBounceAttempts = 0;
         backgroundLoginForEcode = false;
         pendingEcodeLoginUrl = "";
+        backgroundLoginFailureRequiresManualAction = false;
+        lastBackgroundLoginFailureAt = 0L;
+        postLoginVerificationRetries = 0;
         activeLoginOperationId = operationId;
         sessionEpoch += 1L;
         if (!wasBackground) {
@@ -3917,6 +5710,23 @@ public class MainActivity extends Activity {
                 if (!ecodeSessionReady || ecodeReloadAfterBackgroundLogin) {
                     reloadEcodeAfterBackgroundLogin();
                 }
+            }
+            if (alreadyVerified && !wasForEcode) {
+                // 官方 API 与 native 换票已直接测通教务 JSON 接口，无需再发一次易超时的二次探针。
+                postLoginVerificationPending = false;
+                postLoginVerificationForEcode = false;
+                postLoginHadAcademicFailure = false;
+                postLoginOperationId = 0L;
+                pendingAcademicFailureReason = "";
+                backgroundLoginAttemptedForCurrentFailure = false;
+                academicNetworkFailureStreak = 0;
+                lastAcademicSessionHealthyAt = System.currentTimeMillis();
+                if (preferences != null) preferences.edit().putBoolean(HAS_ACADEMIC_SESSION, true).apply();
+                setLastAcademicLoginError("");
+                notifyDashboardLoginStatus("success", "后台登录成功，正在刷新教务数据…");
+                requestDashboardRefreshAfterSessionProbe(true);
+                flushPendingDashboardRefresh();
+                return;
             }
             postLoginVerificationPending = true;
             postLoginVerificationForEcode = wasForEcode;
@@ -3952,6 +5762,8 @@ public class MainActivity extends Activity {
         builtInLoginChallengeVisible = false;
         builtInInteractiveChallengeVisible = false;
         builtInMobileLoginMode = false;
+        builtInOfficialSmsMode = false;
+        stopOfficialSmsCooldown();
         backgroundLoginInProgress = false;
         builtInLoginPortalProbeScheduled = false;
         builtInLoginSessionProbeInProgress = false;
@@ -3969,6 +5781,12 @@ public class MainActivity extends Activity {
             setEcodeError(fullMessage + " 请点击 E 码通区域的登录按钮手动完成登录。");
         }
         if (background) {
+            lastBackgroundLoginFailureAt = System.currentTimeMillis();
+            if (fullMessage.contains("验证码") || fullMessage.contains("短信")
+                    || fullMessage.contains("密码") || fullMessage.contains("账号")
+                    || fullMessage.contains("学号") || fullMessage.contains("锁定")) {
+                backgroundLoginFailureRequiresManualAction = true;
+            }
             hidePortalOverlays();
             if (portalWebView != null) portalWebView.setVisibility(View.GONE);
             if (dashboardHome != null) dashboardHome.setVisibility(View.VISIBLE);
@@ -4044,19 +5862,32 @@ public class MainActivity extends Activity {
         }
     }
 
+    private static boolean containsAuthHint(String lower) {
+        return lower.contains("login")
+                || lower.contains("auth")
+                || lower.contains("session")
+                || lower.contains("forbidden")
+                || lower.contains("unauthori")
+                || lower.contains("expired")
+                || lower.contains("401")
+                || lower.contains("403")
+                || lower.contains("登录")
+                || lower.contains("会话")
+                || lower.contains("认证");
+    }
+
     private boolean isAcademicLoginInvalidResponse(int status, String body) {
         if (status == 401) return true;
         String text = body == null ? "" : body;
         if (text.length() > 600000) text = text.substring(0, 600000);
         String lower = text.toLowerCase(java.util.Locale.ROOT);
-        String compact = lower.replaceAll("\\s+", "");
-        // 教务接口不一定重定向到 HTML 登录页，也可能用 HTTP 200 返回
-        // {loginRequired:true}、{authenticated:false} 或“请先登录”。
-        // 只按“是否 JSON”判断会把这种失效响应误当成健康会话，导致
-        // 后台自动登录根本不会启动。
-        if (text.trim().startsWith("{")) {
+        if (text.length() > 4096 && !containsAuthHint(lower)) {
+            return false;
+        }
+        String trimmed = text.trim();
+        if (trimmed.startsWith("{")) {
             try {
-                JSONObject payload = new JSONObject(text);
+                JSONObject payload = new JSONObject(trimmed);
                 String[] authCodeFields = {"code", "status", "errCode", "errorCode"};
                 for (String field : authCodeFields) {
                     String code = String.valueOf(payload.opt(field)).trim();
@@ -4066,15 +5897,14 @@ public class MainActivity extends Activity {
                 // 后续仍用不依赖 JSON 解析的文本/HTML 规则判断。
             }
         }
+        String compact = WHITESPACE_PATTERN.matcher(lower).replaceAll("");
         if (compact.contains("\"loginrequired\":true")
                 || compact.contains("\"authenticated\":false")
                 || compact.contains("\"loggedin\":false")
                 || compact.contains("\"sessionvalid\":false")) {
             return true;
         }
-        boolean explicitAuthText = lower.matches(
-                "(?s).*(登录失效|请先登录|未登录|登录过期|会话(?:已)?(?:失效|过期)|统一身份认证|unauthori[sz]ed|authentication required|session expired|login required).*"
-        );
+        boolean explicitAuthText = AUTH_INVALID_TEXT_PATTERN.matcher(lower).matches();
         boolean forbiddenWithAuthContext = lower.contains("forbidden")
                 && (lower.contains("login") || lower.contains("auth") || lower.contains("session")
                 || lower.contains("登录") || lower.contains("认证"));
@@ -4088,8 +5918,15 @@ public class MainActivity extends Activity {
 
     private void attemptBuiltInBackgroundLoginOrReport(String reason) {
         LoginCredentials saved = loadBuiltInCredentials();
+        if (saved.isComplete() && backgroundLoginAttemptedForCurrentFailure
+                && !backgroundLoginFailureRequiresManualAction
+                && lastBackgroundLoginFailureAt > 0L
+                && (System.currentTimeMillis() - lastBackgroundLoginFailureAt) >= BACKGROUND_LOGIN_RETRY_COOLDOWN_MS) {
+            backgroundLoginAttemptedForCurrentFailure = false;
+        }
         if (saved.isComplete() && !backgroundLoginAttemptedForCurrentFailure) {
             backgroundLoginAttemptedForCurrentFailure = true;
+            backgroundLoginFailureRequiresManualAction = false;
             backgroundLoginForEcode = false;
             pendingEcodeLoginUrl = "";
             notifyDashboardLoginStatus(
@@ -4190,7 +6027,8 @@ public class MainActivity extends Activity {
     }
 
     private void reloadEcodeAfterBackgroundLogin() {
-        if (ecodeWebView == null) return;
+        ensureEcodeWebView();
+        ecodeInitialLoadStarted = true;
         ecodeReloadAfterBackgroundLogin = false;
         ecodeAutoScrolled = false;
         ecodeProbeAttempts = 0;
@@ -4204,6 +6042,7 @@ public class MainActivity extends Activity {
      * 图形验证码、短信发送、Cookie 和跳转仍由学校页面自己的脚本处理。
      */
     private void startBuiltInMobileLogin() {
+        ensurePortalUi();
         if (portalWebView == null || backgroundLoginInProgress) return;
         cancelAutomaticBackgroundLogin();
         loginMethodForCurrentPortal = LOGIN_METHOD_BUILT_IN;
@@ -4749,19 +6588,14 @@ public class MainActivity extends Activity {
         };
         applyEcodePanelChrome(panel, false);
 
-        ecodeWebView.setBackgroundColor(getColor(R.color.native_background));
-        ecodeWebView.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_YES);
-        panel.addView(ecodeWebView, fullScreenParams());
-
         ecodeCollapsedCard = new FrameLayout(this);
         // 背景交由查询页的 backdrop-filter 层绘制；原生层只画二维码和文字。
         ecodeCollapsedCard.setBackgroundColor(Color.TRANSPARENT);
-        ecodeWebView.setAlpha(0f);
         ecodeCollapsedCard.setContentDescription("校园码，点击查看完整 E 码通");
         ecodeCollapsedCard.setOnClickListener(view -> setEcodeExpanded(true));
 
-        FrameLayout ecodeThumbnailShell = new FrameLayout(this);
-        ecodeThumbnailShell.setBackground(roundBackground(getColor(R.color.native_ecode_thumbnail), 8));
+        ecodeThumbnailShell = new FrameLayout(this);
+        ecodeThumbnailShell.setBackground(hairlineCardBackground(resolveThemeColor(R.color.native_ecode_thumbnail), 10));
         ecodeThumbnailShell.setClipToPadding(true);
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
             ecodeThumbnailShell.setClipToOutline(true);
@@ -4787,15 +6621,15 @@ public class MainActivity extends Activity {
         LinearLayout ecodeCopy = new LinearLayout(this);
         ecodeCopy.setOrientation(LinearLayout.VERTICAL);
         ecodeCopy.setGravity(Gravity.CENTER_VERTICAL);
-        TextView ecodeTitle = new TextView(this);
-        ecodeTitle.setText("校园码");
-        ecodeTitle.setTextColor(getColor(R.color.native_text_primary));
-        ecodeTitle.setTextSize(14);
-        ecodeTitle.setTypeface(null, android.graphics.Typeface.BOLD);
-        ecodeCopy.addView(ecodeTitle, new LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT));
+        ecodeTitleView = new TextView(this);
+        ecodeTitleView.setText("校园码");
+        ecodeTitleView.setTextColor(resolveThemeColor(R.color.native_text_primary));
+        ecodeTitleView.setTextSize(14);
+        ecodeTitleView.setTypeface(null, android.graphics.Typeface.BOLD);
+        ecodeCopy.addView(ecodeTitleView, new LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT));
         ecodeCollapsedTimeView = new TextView(this);
         ecodeCollapsedTimeView.setText("正在准备校园码…");
-        ecodeCollapsedTimeView.setTextColor(getColor(R.color.native_text_secondary));
+        ecodeCollapsedTimeView.setTextColor(resolveThemeColor(R.color.native_text_secondary));
         ecodeCollapsedTimeView.setTextSize(11);
         ecodeCollapsedTimeView.setMaxLines(2);
         LinearLayout.LayoutParams ecodeTimeParams = new LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT);
@@ -4805,14 +6639,14 @@ public class MainActivity extends Activity {
         copyParams.setMargins(dp(100), 0, dp(52), 0);
         ecodeCollapsedCard.addView(ecodeCopy, copyParams);
 
-        TextView ecodeArrow = new TextView(this);
-        ecodeArrow.setText("›");
-        ecodeArrow.setTextColor(getColor(R.color.native_brand_text));
-        ecodeArrow.setTextSize(25);
-        ecodeArrow.setGravity(Gravity.CENTER);
+        ecodeArrowView = new TextView(this);
+        ecodeArrowView.setText("›");
+        ecodeArrowView.setTextColor(resolveThemeColor(R.color.native_text_secondary));
+        ecodeArrowView.setTextSize(25);
+        ecodeArrowView.setGravity(Gravity.CENTER);
         FrameLayout.LayoutParams arrowParams = new FrameLayout.LayoutParams(dp(40), FrameLayout.LayoutParams.MATCH_PARENT, Gravity.END);
         arrowParams.setMargins(0, 0, dp(8), 0);
-        ecodeCollapsedCard.addView(ecodeArrow, arrowParams);
+        ecodeCollapsedCard.addView(ecodeArrowView, arrowParams);
         panel.addView(ecodeCollapsedCard, new FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT, dp(ECODE_COLLAPSED_HEIGHT_DP), Gravity.TOP));
 
@@ -4822,7 +6656,9 @@ public class MainActivity extends Activity {
         ecodeErrorView.setGravity(Gravity.CENTER_VERTICAL);
         ecodeErrorView.setMaxLines(3);
         ecodeErrorView.setPadding(dp(10), dp(7), dp(10), dp(7));
-        ecodeErrorView.setBackground(roundBackground(withAlpha(getColor(R.color.native_error_surface), 235), 12));
+        GradientDrawable ecodeErrorBg = roundBackground(withAlpha(getColor(R.color.native_error_surface), 242), 12);
+        ecodeErrorBg.setStroke(Math.max(1, dp(1)), withAlpha(getColor(R.color.native_error), 96));
+        ecodeErrorView.setBackground(ecodeErrorBg);
         ecodeErrorView.setVisibility(View.GONE);
         FrameLayout.LayoutParams errorParams = new FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT,
@@ -4848,7 +6684,11 @@ public class MainActivity extends Activity {
         ecodeCollapseButton.setTextColor(getColor(R.color.native_text_primary));
         ecodeCollapseButton.setTextSize(12);
         ecodeCollapseButton.setGravity(Gravity.CENTER);
-        ecodeCollapseButton.setBackground(roundBackground(withAlpha(getColor(R.color.native_surface), 230), 18));
+        ecodeCollapseButton.setBackground(hairlineButtonRipple(
+                withAlpha(getColor(R.color.native_surface), 240),
+                withAlpha(getColor(R.color.native_text_primary), 24),
+                18,
+                true));
         ecodeCollapseButton.setOnClickListener(view -> setEcodeExpanded(false));
         ecodeCollapseButton.setVisibility(View.GONE);
         FrameLayout.LayoutParams collapseParams = new FrameLayout.LayoutParams(dp(58), dp(34), Gravity.TOP | Gravity.END);
@@ -4861,7 +6701,11 @@ public class MainActivity extends Activity {
         ecodeRefreshButton.setTextSize(12);
         ecodeRefreshButton.setGravity(Gravity.CENTER);
         ecodeRefreshButton.setContentDescription("刷新校园 E 码通原网页");
-        ecodeRefreshButton.setBackground(roundBackground(withAlpha(getColor(R.color.native_surface), 230), 18));
+        ecodeRefreshButton.setBackground(hairlineButtonRipple(
+                withAlpha(getColor(R.color.native_surface), 240),
+                withAlpha(getColor(R.color.native_text_primary), 24),
+                18,
+                true));
         ecodeRefreshButton.setOnClickListener(view -> refreshEcodePage());
         FrameLayout.LayoutParams refreshParams = new FrameLayout.LayoutParams(dp(58), dp(34), Gravity.TOP | Gravity.END);
         refreshParams.setMargins(0, dp(10), dp(10), 0);
@@ -4873,7 +6717,11 @@ public class MainActivity extends Activity {
         ecodeLoginButton.setTextSize(12);
         ecodeLoginButton.setGravity(Gravity.CENTER);
         ecodeLoginButton.setContentDescription("单独登录校园 E 码通");
-        ecodeLoginButton.setBackground(roundBackground(withAlpha(getColor(R.color.native_surface), 230), 18));
+        ecodeLoginButton.setBackground(hairlineButtonRipple(
+                withAlpha(getColor(R.color.native_surface), 240),
+                withAlpha(getColor(R.color.native_text_primary), 24),
+                18,
+                true));
         ecodeLoginButton.setOnClickListener(view -> openEcodeLogin());
         FrameLayout.LayoutParams loginParams = new FrameLayout.LayoutParams(dp(58), dp(34), Gravity.TOP | Gravity.END);
         loginParams.setMargins(0, dp(10), dp(142), 0);
@@ -4908,7 +6756,12 @@ public class MainActivity extends Activity {
         ecodeLoginButton.setVisibility(expanded ? View.VISIBLE : View.GONE);
         applyEcodePanelChrome(ecodePanel, expanded);
         updateEcodeStatusPresentation();
-        ecodeWebView.setAlpha(expanded ? 1f : 0f);
+        if (expanded) {
+            loadEcodeIfNeeded();
+        }
+        if (ecodeWebView != null) {
+            ecodeWebView.setAlpha(expanded ? 1f : 0f);
+        }
         if (!nativeMotionEnabled()) {
             params.height = target;
             ecodePanel.setLayoutParams(params);
@@ -4949,7 +6802,8 @@ public class MainActivity extends Activity {
     }
 
     private void refreshEcodePage() {
-        if (ecodeWebView == null) return;
+        ensureEcodeWebView();
+        ecodeInitialLoadStarted = true;
         ecodeAutoScrolled = false;
         ecodeProbeAttempts = 0;
         setEcodeProgress("正在手动刷新学校 E 码通原网页…");
@@ -4960,7 +6814,8 @@ public class MainActivity extends Activity {
     }
 
     private void openEcodeLogin() {
-        if (ecodeWebView == null) return;
+        ensureEcodeWebView();
+        ecodeInitialLoadStarted = true;
         setEcodeExpanded(true);
         ecodeAutoScrolled = false;
         ecodeProbeAttempts = 0;
@@ -4977,7 +6832,10 @@ public class MainActivity extends Activity {
         if (ecodePanelHidden == nextHidden && ecodePanel.getAnimation() == null) return;
         ecodePanelHidden = nextHidden;
         applyEcodePanelVisibility(true);
-        if (!nextHidden && !ecodeStatusIsError) scheduleEcodeProbe(360);
+        if (!nextHidden) {
+            loadEcodeIfNeeded();
+            if (!ecodeStatusIsError) scheduleEcodeProbe(360);
+        }
     }
 
     private void applyEcodePanelVisibility(boolean animated) {
@@ -5068,7 +6926,7 @@ public class MainActivity extends Activity {
         }
         if (ecodeCollapsedTimeView != null && !ecodeStatusMessage.isEmpty()) {
             ecodeCollapsedTimeView.setText(ecodeStatusIsError ? "暂时无法读取，点此查看或重试" : "正在准备校园码…");
-            ecodeCollapsedTimeView.setTextColor(getColor(R.color.native_text_secondary));
+            ecodeCollapsedTimeView.setTextColor(resolveThemeColor(R.color.native_text_secondary));
         }
         if (ecodeErrorView != null) {
             // Only a real failure can create a banner, and only inside the
@@ -5413,7 +7271,6 @@ public class MainActivity extends Activity {
         // 到达；dashboard.js 自己负责 single-flight/coalescing，这里只做一次
         // 轻量的桥接转发，绝不在 E 码通 ready 时额外刷新。
         if (dashboardWebView == null || !dashboardLoaded || !dashboardPageReady) return;
-        cookieManager.flush();
         dashboardWebView.post(() -> dashboardWebView.evaluateJavascript(
                 "window.__refreshDashboard && window.__refreshDashboard(" + forceTerms + ");", null));
     }
@@ -5441,6 +7298,7 @@ public class MainActivity extends Activity {
         if (!accessNetworkProbeDone) return;
         dashboardHandshakeReceived = true;
         requestDashboardRefreshAfterSessionProbe(false);
+        scheduleDeferredEcodeLoad(650L);
         long now = System.currentTimeMillis();
         if (lastAcademicSessionHealthyAt > 0L
                 && now - lastAcademicSessionHealthyAt < ACADEMIC_PROBE_COOLDOWN_MS) {
@@ -5506,6 +7364,11 @@ public class MainActivity extends Activity {
     }
 
     private void performAcademicSessionProbe(long probeId, long probeEpoch, long loginOperationId, String reason) {
+        if (loginOperationId > 0L) {
+            try {
+                cookieManager.flush();
+            } catch (Exception ignored) { /* best effort cookie flush */ }
+        }
         long deadline = System.currentTimeMillis() + ACADEMIC_PROBE_TOTAL_BUDGET_MS;
         AcademicProbeResult result = probeAcademicEndpoint(
                 academicRootUrl() + "/jwapp/sys/homeapp/api/home/currentUser.do",
@@ -5526,44 +7389,61 @@ public class MainActivity extends Activity {
     }
 
     private AcademicProbeResult probeAcademicEndpoint(String urlText, int timeoutMs) {
-        HttpURLConnection connection = null;
         try {
             if (!isAllowedNativeRequestUrl(urlText)) {
                 return new AcademicProbeResult(AcademicProbeResult.UNKNOWN, -1, "探测地址不在允许的学校范围内");
             }
-            URL url = new URL(urlText);
-            connection = (HttpURLConnection) url.openConnection();
-            connection.setRequestMethod("GET");
-            connection.setConnectTimeout(timeoutMs);
-            connection.setReadTimeout(timeoutMs);
-            connection.setInstanceFollowRedirects(true);
-            connection.setUseCaches(false);
-            connection.setRequestProperty("Accept", "application/json, text/plain, */*");
-            connection.setRequestProperty("Fetch-Api", "true");
-            String cookie = cookieManager.getCookie(urlText);
-            if (cookie != null && !cookie.isEmpty()) connection.setRequestProperty("Cookie", cookie);
-            int status = connection.getResponseCode();
-            storeResponseCookies(urlText, connection.getHeaderFields());
-            InputStream stream = status >= 400 ? connection.getErrorStream() : connection.getInputStream();
-            String body = readResponseLimited(stream, 180000);
-            if (isAcademicLoginInvalidResponse(status, body)) {
-                return new AcademicProbeResult(AcademicProbeResult.INVALID, status, "WebVPN 返回统一身份认证登录页");
+            Map<String, String> headers = new LinkedHashMap<>();
+            headers.put("Accept", "application/json, text/plain, */*");
+            headers.put("Accept-Encoding", "gzip, deflate");
+            headers.put("Connection", "keep-alive");
+            headers.put("Fetch-Api", "true");
+            AcademicHttpHelper.HttpResponse resp = AcademicHttpHelper.followRedirects(
+                    nativeHttpTransport(),
+                    nativeCookieSink(),
+                    this::isAllowedNativeRequestUrl,
+                    urlText,
+                    "GET",
+                    "",
+                    headers,
+                    timeoutMs,
+                    10
+            );
+            if ("REDIRECT_BLOCKED".equals(resp.body)) {
+                return new AcademicProbeResult(AcademicProbeResult.UNKNOWN, -1, "探测重定向地址不在允许的学校域名内");
             }
-            String trimmed = body.trim();
-            if (status >= 200 && status < 400
+            if (isAcademicLoginInvalidResponse(resp.statusCode, resp.body)) {
+                return new AcademicProbeResult(AcademicProbeResult.INVALID, resp.statusCode, "WebVPN 返回统一身份认证登录页");
+            }
+            String trimmed = resp.body.trim();
+            if (resp.statusCode >= 200 && resp.statusCode < 400
                     && (trimmed.startsWith("{") || trimmed.startsWith("["))) {
-                return new AcademicProbeResult(AcademicProbeResult.HEALTHY, status, "轻量会话探测成功");
+                final String currentUserSuffix = "/jwapp/sys/homeapp/api/home/currentUser.do";
+                if (urlText != null && urlText.endsWith(currentUserSuffix) && trimmed.startsWith("{")) {
+                    String rootUrl = urlText.substring(0, urlText.length() - currentUserSuffix.length());
+                    boolean switchedRole = AcademicHttpHelper.ensureStudentRoleFromCurrentUserJson(
+                            nativeHttpTransport(),
+                            nativeCookieSink(),
+                            this::isAllowedNativeRequestUrl,
+                            rootUrl,
+                            resp.body,
+                            Math.min(Math.max(timeoutMs, 1500), 3500),
+                            academicRequestUserAgent()
+                    );
+                    if (switchedRole) {
+                        recordLoginDiagnostic("role-switch", "student-role-activated");
+                    }
+                }
+                return new AcademicProbeResult(AcademicProbeResult.HEALTHY, resp.statusCode, "轻量会话探测成功");
             }
-            return new AcademicProbeResult(AcademicProbeResult.UNKNOWN, status,
-                    "WebVPN 探测未返回可确认的 JSON 会话数据（HTTP " + status + "）");
+            return new AcademicProbeResult(AcademicProbeResult.UNKNOWN, resp.statusCode,
+                    "WebVPN 探测未返回可确认的 JSON 会话数据（HTTP " + resp.statusCode + "）");
         } catch (Exception error) {
             return new AcademicProbeResult(
                     AcademicProbeResult.UNKNOWN,
                     -1,
                     error.getMessage() == null ? "WebVPN 会话探测超时或网络不可用" : error.getMessage()
             );
-        } finally {
-            if (connection != null) connection.disconnect();
         }
     }
 
@@ -5603,6 +7483,15 @@ public class MainActivity extends Activity {
         // 连续两次且已有会话提示时，才允许进入一次受冷却保护的恢复流程。
         academicNetworkFailureStreak += 1;
         if (postLoginVerificationPending && loginOperationId == postLoginOperationId) {
+            if (postLoginVerificationRetries < 1 && root != null) {
+                postLoginVerificationRetries += 1;
+                root.postDelayed(() -> {
+                    if (postLoginVerificationPending && postLoginOperationId == loginOperationId) {
+                        requestAcademicSessionProbe("post-login-verification-retry", loginOperationId, true);
+                    }
+                }, 1000L);
+                return;
+            }
             finishPostLoginVerificationFailure(
                     "登录后无法确认教务会话：WebVPN 暂时不可用，请稍后重试。"
             );
@@ -5677,6 +7566,22 @@ public class MainActivity extends Activity {
         }
     }
 
+    private GradientDrawable hairlineCardBackground(int fillColor, int radiusDp) {
+        GradientDrawable drawable = roundBackground(fillColor, radiusDp);
+        drawable.setStroke(Math.max(1, dp(1)), resolveThemeColor(R.color.native_border));
+        return drawable;
+    }
+
+    private RippleDrawable hairlineButtonRipple(int fillColor, int rippleColor, int radiusDp, boolean withBorder) {
+        GradientDrawable content = withBorder
+                ? hairlineCardBackground(fillColor, radiusDp)
+                : roundBackground(fillColor, radiusDp);
+        return new RippleDrawable(
+                ColorStateList.valueOf(rippleColor),
+                content,
+                roundBackground(Color.WHITE, radiusDp));
+    }
+
     private GradientDrawable roundBackground(int color, int radiusDp) {
         return roundBackground(color, radiusDp, radiusDp, radiusDp, radiusDp);
     }
@@ -5705,9 +7610,110 @@ public class MainActivity extends Activity {
         return Math.round(value * getResources().getDisplayMetrics().density);
     }
 
-    private boolean isDarkMode() {
+    private static String normalizeThemeMode(String mode) {
+        if (mode == null) return THEME_MODE_SYSTEM;
+        String normalized = mode.trim().toLowerCase(Locale.ROOT);
+        if (THEME_MODE_LIGHT.equals(normalized)) return THEME_MODE_LIGHT;
+        if (THEME_MODE_DARK.equals(normalized)) return THEME_MODE_DARK;
+        return THEME_MODE_SYSTEM;
+    }
+
+    private boolean isSystemNightMode() {
         return (getResources().getConfiguration().uiMode & Configuration.UI_MODE_NIGHT_MASK)
                 == Configuration.UI_MODE_NIGHT_YES;
+    }
+
+    private boolean isDarkMode() {
+        String mode = cachedThemeMode;
+        if (THEME_MODE_DARK.equals(mode)) return true;
+        if (THEME_MODE_LIGHT.equals(mode)) return false;
+        return isSystemNightMode();
+    }
+
+    private int resolveThemeColor(int colorResId) {
+        boolean wantDark = isDarkMode();
+        if (wantDark == isSystemNightMode()) {
+            return getColor(colorResId);
+        }
+        Configuration overrideConfig = new Configuration(getResources().getConfiguration());
+        overrideConfig.uiMode = (overrideConfig.uiMode & ~Configuration.UI_MODE_NIGHT_MASK)
+                | (wantDark ? Configuration.UI_MODE_NIGHT_YES : Configuration.UI_MODE_NIGHT_NO);
+        return createConfigurationContext(overrideConfig).getColor(colorResId);
+    }
+
+    private void updateSystemBarsAppearance() {
+        boolean darkMode = isDarkMode();
+        int systemUiVisibility = View.SYSTEM_UI_FLAG_LAYOUT_STABLE
+                | View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN | View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION;
+        if (!darkMode) systemUiVisibility |= View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR;
+        if (!darkMode && Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            systemUiVisibility |= View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR;
+        }
+        getWindow().getDecorView().setSystemUiVisibility(systemUiVisibility);
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            WindowInsetsController controller = getWindow().getInsetsController();
+            if (controller != null) {
+                int appearanceMask = WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS
+                        | WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS;
+                controller.setSystemBarsAppearance(darkMode ? 0 : appearanceMask, appearanceMask);
+            }
+        }
+        getWindow().setNavigationBarColor(resolveThemeColor(R.color.native_background));
+    }
+
+    /**
+     * 网页内切换浅色/深色/跟随系统时，仅同步系统栏图标对比度与原生容器表面色，
+     * 不触发 Activity 重建，避免打断 WebView 内的 View Transitions 圆形揭幕动画。
+     */
+    private void applyThemeAppearance() {
+        updateSystemBarsAppearance();
+        int bgColor = resolveThemeColor(R.color.native_background);
+        int surfaceColor = resolveThemeColor(R.color.native_surface);
+        int textPrimary = resolveThemeColor(R.color.native_text_primary);
+        int textSecondary = resolveThemeColor(R.color.native_text_secondary);
+        int brandText = resolveThemeColor(R.color.native_brand_text);
+        int rippleColor = withAlpha(textPrimary, 24);
+
+        if (root != null) root.setBackgroundColor(bgColor);
+        if (dashboardHome != null) dashboardHome.setBackgroundColor(bgColor);
+        if (dashboardWebView != null) dashboardWebView.setBackgroundColor(bgColor);
+        if (ecodeWebView != null) ecodeWebView.setBackgroundColor(bgColor);
+        if (loginHeaderBackdrop != null) loginHeaderBackdrop.setBackgroundColor(bgColor);
+        if (moocPanel != null) moocPanel.setBackgroundColor(bgColor);
+        if (ecodePanel != null) {
+            applyEcodePanelChrome(ecodePanel, ecodeExpanded);
+            if (ecodeExpanded && isDarkMode() != isSystemNightMode()) {
+                ecodePanel.setBackground(roundBackground(surfaceColor, 0, 0, 12, 12));
+            }
+        }
+        if (ecodeThumbnailShell != null) {
+            ecodeThumbnailShell.setBackground(hairlineCardBackground(resolveThemeColor(R.color.native_ecode_thumbnail), 10));
+        }
+        if (ecodeLoadingProgress != null) {
+            ecodeLoadingProgress.setIndeterminateTintList(ColorStateList.valueOf(brandText));
+        }
+        if (ecodeTitleView != null) ecodeTitleView.setTextColor(textPrimary);
+        if (ecodeCollapsedTimeView != null) ecodeCollapsedTimeView.setTextColor(textSecondary);
+        if (ecodeArrowView != null) ecodeArrowView.setTextColor(textSecondary);
+        if (ecodeErrorView != null) {
+            int errColor = resolveThemeColor(R.color.native_error);
+            ecodeErrorView.setTextColor(errColor);
+            GradientDrawable ecodeErrorBg = roundBackground(withAlpha(resolveThemeColor(R.color.native_error_surface), 242), 12);
+            ecodeErrorBg.setStroke(Math.max(1, dp(1)), withAlpha(errColor, 96));
+            ecodeErrorView.setBackground(ecodeErrorBg);
+        }
+        if (ecodeCollapseButton != null) {
+            ecodeCollapseButton.setTextColor(textPrimary);
+            ecodeCollapseButton.setBackground(hairlineButtonRipple(withAlpha(surfaceColor, 240), rippleColor, 18, true));
+        }
+        if (ecodeRefreshButton != null) {
+            ecodeRefreshButton.setTextColor(textPrimary);
+            ecodeRefreshButton.setBackground(hairlineButtonRipple(withAlpha(surfaceColor, 240), rippleColor, 18, true));
+        }
+        if (ecodeLoginButton != null) {
+            ecodeLoginButton.setTextColor(textPrimary);
+            ecodeLoginButton.setBackground(hairlineButtonRipple(withAlpha(surfaceColor, 240), rippleColor, 18, true));
+        }
     }
 
     @Override
@@ -5721,6 +7727,15 @@ public class MainActivity extends Activity {
             lastBackgroundAt = 0L;
             if (stayedInBackgroundLongEnough && now - lastForegroundProbeAt >= FOREGROUND_PROBE_INTERVAL_MS) {
                 lastForegroundProbeAt = now;
+                if (!backgroundLoginFailureRequiresManualAction
+                        && backgroundLoginAttemptedForCurrentFailure
+                        && lastBackgroundLoginFailureAt > 0L
+                        && (now - lastBackgroundLoginFailureAt) >= BACKGROUND_LOGIN_RETRY_COOLDOWN_MS) {
+                    backgroundLoginAttemptedForCurrentFailure = false;
+                }
+                if (ACCESS_NETWORK_AUTO.equals(accessNetworkMode)) {
+                    startAccessNetworkResolve();
+                }
                 // 前台恢复代表用户可能刚从无网环境回来；先登记一次待同步
                 // 意图，只有 HEALTHY 探测才真正刷新，UNKNOWN 不会触发重登。
                 requestDashboardRefreshAfterSessionProbe(false);
@@ -5738,6 +7753,7 @@ public class MainActivity extends Activity {
     protected void onPause() {
         super.onPause();
         if (dashboardVisible) lastBackgroundAt = System.currentTimeMillis();
+        networkExecutor.execute(cookieManager::flush);
     }
 
     @Override
@@ -5785,6 +7801,14 @@ public class MainActivity extends Activity {
 
     @Override
     public void onBackPressed() {
+        if (moocPanel != null && moocViewerVisible && moocPanel.getVisibility() == View.VISIBLE) {
+            if (moocWebView != null && moocWebView.canGoBack()) {
+                moocWebView.goBack();
+            } else {
+                hideMoocViewer();
+            }
+            return;
+        }
         if (dashboardVisible) {
             if (ecodeExpanded) {
                 setEcodeExpanded(false);
@@ -5804,7 +7828,7 @@ public class MainActivity extends Activity {
             }
             return;
         }
-        if (portalWebView.canGoBack()) {
+        if (portalWebView != null && portalWebView.canGoBack()) {
             portalWebView.goBack();
             return;
         }
@@ -5813,13 +7837,16 @@ public class MainActivity extends Activity {
 
     @Override
     protected void onDestroy() {
+        unregisterAdaptiveRefreshListener();
         if (ecodeSizeAnimator != null) ecodeSizeAnimator.cancel();
         if (ecodeVisibilityAnimator != null) ecodeVisibilityAnimator.cancel();
+        stopOfficialSmsCooldown();
         cookieManager.flush();
         networkExecutor.shutdownNow();
         if (portalWebView != null) portalWebView.destroy();
         if (ecodeWebView != null) { ecodeWebView.removeCallbacks(ecodeProbeRunnable); ecodeWebView.destroy(); }
-        if (dashboardWebView != null) dashboardWebView.destroy();
+        if (dashboardWebView != null) { dashboardWebView.removeCallbacks(ecodeDeferredLoadRunnable); dashboardWebView.destroy(); }
+        if (moocWebView != null) { moocWebView.destroy(); }
         super.onDestroy();
     }
 
@@ -5832,7 +7859,9 @@ public class MainActivity extends Activity {
     @Override
     public void onConfigurationChanged(Configuration configuration) {
         super.onConfigurationChanged(configuration);
+        displayDensity = Math.max(0.5f, getResources().getDisplayMetrics().density);
         configureHighRefreshRate();
+        applyThemeAppearance();
         if (root != null) root.requestApplyInsets();
     }
 
@@ -5857,7 +7886,17 @@ public class MainActivity extends Activity {
 
         @android.webkit.JavascriptInterface
         public void probeAcademicSession(String reason) {
-            requestAcademicSessionProbe(reason == null ? "page-request" : reason);
+            String normalized = reason == null ? "page-request" : reason.trim();
+            if ("manual-refresh".equals(normalized)) {
+                runOnUiThread(() -> {
+                    if (!backgroundLoginInProgress && !backgroundLoginFailureRequiresManualAction) {
+                        backgroundLoginAttemptedForCurrentFailure = false;
+                    }
+                    requestAcademicSessionProbe("manual-refresh", 0L, true);
+                });
+                return;
+            }
+            requestAcademicSessionProbe(normalized);
         }
 
         @android.webkit.JavascriptInterface
@@ -5868,6 +7907,51 @@ public class MainActivity extends Activity {
         @android.webkit.JavascriptInterface
         public void openWebVpnUrl(String url) {
             openGeneratedWebVpnUrl(url);
+        }
+
+        @android.webkit.JavascriptInterface
+        public String getMoocCsrfKey() {
+            return extractCookieValue(cookieManager.getCookie(MOOC_ORIGIN + "/"), "NTESSTUDYSI");
+        }
+
+        @android.webkit.JavascriptInterface
+        public void openMoocUrl(String url) {
+            runOnUiThread(() -> showMoocViewer(url));
+        }
+
+        @android.webkit.JavascriptInterface
+        public String loadMoocCache() {
+            return loadMoocCachePayload();
+        }
+
+        @android.webkit.JavascriptInterface
+        public boolean saveMoocCache(String payload) {
+            return saveMoocCachePayload(payload);
+        }
+
+        @android.webkit.JavascriptInterface
+        public void clearMoocCache() {
+            clearMoocCachePayload();
+        }
+
+        @android.webkit.JavascriptInterface
+        public String getMoocCredentialState() {
+            return getMoocCredentialStateJson();
+        }
+
+        @android.webkit.JavascriptInterface
+        public String saveMoocCredentials(String account, String password, boolean autoLogin) {
+            return saveMoocCredentialsJson(account, password, autoLogin);
+        }
+
+        @android.webkit.JavascriptInterface
+        public boolean clearMoocCredentials() {
+            return clearMoocCredentialsStore();
+        }
+
+        @android.webkit.JavascriptInterface
+        public void startMoocAutoLogin(boolean background) {
+            startMoocAutoLoginFlow(background);
         }
 
         @android.webkit.JavascriptInterface
@@ -5886,7 +7970,7 @@ public class MainActivity extends Activity {
         public void setEcodePanelTop(float topCssPixels) {
             if (!Float.isFinite(topCssPixels) || topCssPixels < 0 || topCssPixels > 240) return;
             runOnUiThread(() -> {
-                ecodePanelTopPx = Math.round(topCssPixels * getResources().getDisplayMetrics().density);
+                ecodePanelTopPx = Math.round(topCssPixels * displayDensity);
                 if (ecodePanel == null) return;
                 FrameLayout.LayoutParams params = (FrameLayout.LayoutParams) ecodePanel.getLayoutParams();
                 if (params.topMargin == ecodePanelTopPx) return;
@@ -5897,7 +7981,7 @@ public class MainActivity extends Activity {
 
         @android.webkit.JavascriptInterface
         public float getStatusBarInset() {
-            return statusBarInsetPx / getResources().getDisplayMetrics().density;
+            return statusBarInsetPx / displayDensity;
         }
 
         @android.webkit.JavascriptInterface
@@ -5926,7 +8010,7 @@ public class MainActivity extends Activity {
 
         @android.webkit.JavascriptInterface
         public String getLoginMethod() {
-            return preferences == null ? LOGIN_METHOD_BUILT_IN : readLoginMethodPreference();
+            return cachedLoginMethod == null ? LOGIN_METHOD_BUILT_IN : cachedLoginMethod;
         }
 
         @android.webkit.JavascriptInterface
@@ -5936,6 +8020,7 @@ public class MainActivity extends Activity {
             else if (LOGIN_METHOD_PASSWORD.equals(method)) normalized = LOGIN_METHOD_PASSWORD;
             else normalized = LOGIN_METHOD_BUILT_IN;
             loginMethodForCurrentPortal = normalized;
+            cachedLoginMethod = normalized;
             if (preferences != null) {
                 preferences.edit().putString(DEFAULT_LOGIN_METHOD, normalized).apply();
             }
@@ -5943,11 +8028,12 @@ public class MainActivity extends Activity {
 
         @android.webkit.JavascriptInterface
         public boolean getToastNotificationsEnabled() {
-            return preferences != null && preferences.getBoolean(TOAST_NOTIFICATIONS_ENABLED, false);
+            return cachedToastNotificationsEnabled;
         }
 
         @android.webkit.JavascriptInterface
         public void setToastNotificationsEnabled(boolean enabled) {
+            cachedToastNotificationsEnabled = enabled;
             if (preferences != null) {
                 preferences.edit().putBoolean(TOAST_NOTIFICATIONS_ENABLED, enabled).apply();
             }
@@ -5955,7 +8041,7 @@ public class MainActivity extends Activity {
 
         @android.webkit.JavascriptInterface
         public String getCurrentTermSettings() {
-            return preferences == null ? "" : preferences.getString(CURRENT_TERM_SETTINGS, "");
+            return cachedCurrentTermSettings == null ? "" : cachedCurrentTermSettings;
         }
 
         @android.webkit.JavascriptInterface
@@ -5964,13 +8050,14 @@ public class MainActivity extends Activity {
             String normalized = payload == null ? "" : payload.trim();
             // 这里只保存模式、学期代码、来源和同步时间；限制大小，避免页面误传大对象。
             if (normalized.length() > 4096) return;
+            cachedCurrentTermSettings = normalized;
             if (normalized.isEmpty()) preferences.edit().remove(CURRENT_TERM_SETTINGS).apply();
             else preferences.edit().putString(CURRENT_TERM_SETTINGS, normalized).apply();
         }
 
         @android.webkit.JavascriptInterface
         public String getCampusSetting() {
-            return preferences == null ? "" : preferences.getString(CAMPUS_SETTING, "");
+            return cachedCampusSetting == null ? "" : cachedCampusSetting;
         }
 
         @android.webkit.JavascriptInterface
@@ -5978,10 +8065,27 @@ public class MainActivity extends Activity {
             if (preferences == null) return;
             String normalized = value == null ? "" : value.trim().toLowerCase(java.util.Locale.ROOT);
             if (!"nanhu".equals(normalized) && !"hunnan".equals(normalized)) {
+                cachedCampusSetting = "";
                 preferences.edit().remove(CAMPUS_SETTING).apply();
                 return;
             }
+            cachedCampusSetting = normalized;
             preferences.edit().putString(CAMPUS_SETTING, normalized).apply();
+        }
+
+        @android.webkit.JavascriptInterface
+        public String getThemeMode() {
+            return cachedThemeMode == null ? THEME_MODE_SYSTEM : cachedThemeMode;
+        }
+
+        @android.webkit.JavascriptInterface
+        public void setThemeMode(String mode) {
+            final String normalized = normalizeThemeMode(mode);
+            cachedThemeMode = normalized;
+            if (preferences != null) {
+                preferences.edit().putString(THEME_MODE_PREF_KEY, normalized).apply();
+            }
+            runOnUiThread(MainActivity.this::applyThemeAppearance);
         }
 
         @android.webkit.JavascriptInterface
@@ -6177,9 +8281,46 @@ public class MainActivity extends Activity {
 
     private void performRequest(String requestId, String method, String urlText, String body, String headersJson, long requestEpoch) {
         HttpURLConnection connection = null;
+        boolean isMooc = isAllowedMoocRequestUrl(urlText);
         try {
-            if (!isAllowedNativeRequestUrl(urlText)) {
-                deliver(requestId, -1, "只允许访问东北大学教务、统一认证、E 码通或 WebVPN 地址");
+            if (!isAllowedNativeRequestUrl(urlText) && !isMooc) {
+                deliver(requestId, -1, "只允许访问东北大学教务、统一认证、E 码通、WebVPN 或中国大学 MOOC 只读地址");
+                return;
+            }
+
+            if (!isMooc) {
+                Map<String, String> requestHeaders = new LinkedHashMap<>();
+                requestHeaders.put("Connection", "keep-alive");
+                requestHeaders.put("Accept-Encoding", "gzip, deflate");
+                requestHeaders.put("User-Agent", academicRequestUserAgent());
+                if (headersJson != null && !headersJson.isEmpty()) {
+                    JSONObject headers = new JSONObject(headersJson);
+                    Iterator<String> keys = headers.keys();
+                    while (keys.hasNext()) {
+                        String key = keys.next();
+                        Object value = headers.opt(key);
+                        if (value != null && value != JSONObject.NULL) {
+                            requestHeaders.put(key, String.valueOf(value));
+                        }
+                    }
+                }
+                AcademicHttpHelper.HttpResponse resp = AcademicHttpHelper.followRedirects(
+                        nativeHttpTransport(),
+                        nativeCookieSink(),
+                        this::isAllowedNativeRequestUrl,
+                        urlText,
+                        method == null || method.isEmpty() ? "GET" : method,
+                        body,
+                        requestHeaders,
+                        12000,
+                        10
+                );
+                if ("REDIRECT_BLOCKED".equals(resp.body)) {
+                    deliver(requestId, -1, "只允许访问东北大学教务、统一认证、E 码通或 WebVPN 地址");
+                    return;
+                }
+                applyAcademicResponseStatus(requestEpoch, resp.statusCode, urlText, resp.body);
+                deliver(requestId, resp.statusCode, resp.body);
                 return;
             }
 
@@ -6191,7 +8332,11 @@ public class MainActivity extends Activity {
             connection.setInstanceFollowRedirects(true);
             connection.setUseCaches(false);
             connection.setDoInput(true);
+            connection.setRequestProperty("Connection", "keep-alive");
 
+            boolean hasAcceptEncoding = false;
+            boolean hasOrigin = false;
+            boolean hasReferer = false;
             String cookie = cookieManager.getCookie(urlText);
             if (cookie != null && !cookie.isEmpty()) {
                 connection.setRequestProperty("Cookie", cookie);
@@ -6204,33 +8349,78 @@ public class MainActivity extends Activity {
                     String key = keys.next();
                     Object value = headers.opt(key);
                     if (value != null && value != JSONObject.NULL) {
+                        if ("accept-encoding".equalsIgnoreCase(key)) hasAcceptEncoding = true;
+                        if ("origin".equalsIgnoreCase(key)) hasOrigin = true;
+                        if ("referer".equalsIgnoreCase(key)) hasReferer = true;
                         connection.setRequestProperty(key, String.valueOf(value));
                     }
                 }
+            }
+            connection.setRequestProperty("User-Agent", MOOC_DESKTOP_USER_AGENT);
+            if (!hasOrigin) connection.setRequestProperty("Origin", MOOC_ORIGIN);
+            if (!hasReferer) connection.setRequestProperty("Referer", MOOC_HOME_URL);
+            if (!hasAcceptEncoding) {
+                connection.setRequestProperty("Accept-Encoding", "gzip, deflate");
             }
 
             String requestMethod = connection.getRequestMethod();
             if (!"GET".equalsIgnoreCase(requestMethod) && body != null && !body.isEmpty()) {
                 connection.setDoOutput(true);
                 byte[] bytes = body.getBytes(StandardCharsets.UTF_8);
-                try (java.io.OutputStream output = connection.getOutputStream()) {
+                connection.setFixedLengthStreamingMode(bytes.length);
+                try (OutputStream output = connection.getOutputStream()) {
                     output.write(bytes);
                 }
             }
 
             int status = connection.getResponseCode();
+            URL finalUrl = connection.getURL();
+            String finalUrlText = finalUrl == null ? "" : finalUrl.toString();
+            String finalHost = finalUrl == null || finalUrl.getHost() == null
+                    ? ""
+                    : finalUrl.getHost().toLowerCase(java.util.Locale.ROOT);
+            if (!isAllowedMoocRequestUrl(finalUrlText) && !"www.icourse163.org".equals(finalHost)) {
+                connection.disconnect();
+                deliver(requestId, -1, "只允许访问中国大学 MOOC 只读接口");
+                return;
+            }
             storeResponseCookies(urlText, connection.getHeaderFields());
             InputStream stream = status >= 400 ? connection.getErrorStream() : connection.getInputStream();
-            String responseBody = readResponse(stream);
-            applyAcademicResponseStatus(requestEpoch, status, urlText, responseBody);
+            String responseBody = readResponse(wrapDecodedStream(connection, stream));
             deliver(requestId, status, responseBody);
         } catch (Exception error) {
-            runOnUiThread(() -> {
-                if (requestEpoch == sessionEpoch) recordAcademicNetworkFailure(error.getMessage());
-            });
-            deliver(requestId, -1, error.getMessage() == null ? "原生网络请求失败" : error.getMessage());
-        } finally {
             if (connection != null) connection.disconnect();
+            if (!isMooc) {
+                runOnUiThread(() -> {
+                    if (requestEpoch == sessionEpoch) recordAcademicNetworkFailure(error.getMessage());
+                });
+            }
+            deliver(requestId, -1, error.getMessage() == null ? "原生网络请求失败" : error.getMessage());
+        }
+    }
+
+    private InputStream wrapDecodedStream(HttpURLConnection connection, InputStream stream) throws IOException {
+        if (stream == null || connection == null) return stream;
+        String encoding = connection.getContentEncoding();
+        if (encoding == null) return stream;
+        String lower = encoding.trim().toLowerCase(Locale.ROOT);
+        if ("gzip".equals(lower)) return new GZIPInputStream(stream, 16384);
+        if ("deflate".equals(lower)) return new InflaterInputStream(stream);
+        return stream;
+    }
+
+    private void scheduleDebouncedCookieFlush() {
+        if (cookieFlushScheduled) return;
+        cookieFlushScheduled = true;
+        Runnable flushTask = () -> {
+            cookieFlushScheduled = false;
+            networkExecutor.execute(cookieManager::flush);
+        };
+        if (root != null) {
+            root.postDelayed(flushTask, 2000L);
+        } else {
+            cookieFlushScheduled = false;
+            networkExecutor.execute(cookieManager::flush);
         }
     }
 
@@ -6271,6 +8461,7 @@ public class MainActivity extends Activity {
 
     private void storeResponseCookies(String url, Map<String, List<String>> headers) {
         if (headers == null) return;
+        boolean storedAny = false;
         for (Map.Entry<String, List<String>> entry : headers.entrySet()) {
             if (entry.getKey() == null || !"set-cookie".equalsIgnoreCase(entry.getKey())) continue;
             List<String> values = entry.getValue();
@@ -6278,19 +8469,23 @@ public class MainActivity extends Activity {
             for (String value : values) {
                 if (value != null && !value.isEmpty()) {
                     cookieManager.setCookie(url, value);
+                    storedAny = true;
                 }
             }
         }
-        cookieManager.flush();
+        if (storedAny) {
+            scheduleDebouncedCookieFlush();
+        }
     }
 
     private String readResponse(InputStream stream) throws IOException {
         if (stream == null) return "";
-        StringBuilder result = new StringBuilder();
-        try (BufferedReader reader = new BufferedReader(new InputStreamReader(stream, StandardCharsets.UTF_8))) {
-            String line;
-            while ((line = reader.readLine()) != null) {
-                result.append(line).append('\n');
+        StringBuilder result = new StringBuilder(16384);
+        try (BufferedReader reader = new BufferedReader(new InputStreamReader(stream, StandardCharsets.UTF_8), 32768)) {
+            char[] buffer = new char[32768];
+            int read;
+            while ((read = reader.read(buffer)) >= 0) {
+                result.append(buffer, 0, read);
             }
         }
         return result.toString();
@@ -6298,9 +8493,9 @@ public class MainActivity extends Activity {
 
     private String readResponseLimited(InputStream stream, int maxChars) throws IOException {
         if (stream == null) return "";
-        StringBuilder result = new StringBuilder(Math.min(maxChars, 8192));
-        try (BufferedReader reader = new BufferedReader(new InputStreamReader(stream, StandardCharsets.UTF_8))) {
-            char[] buffer = new char[4096];
+        StringBuilder result = new StringBuilder(Math.min(maxChars, 16384));
+        try (BufferedReader reader = new BufferedReader(new InputStreamReader(stream, StandardCharsets.UTF_8), 32768)) {
+            char[] buffer = new char[16384];
             int read;
             while ((read = reader.read(buffer)) >= 0 && result.length() < maxChars) {
                 int remaining = maxChars - result.length();
@@ -6314,7 +8509,17 @@ public class MainActivity extends Activity {
         if (dashboardWebView == null) return;
         String safeId = JSONObject.quote(requestId == null ? "" : requestId);
         String safeBody = JSONObject.quote(body == null ? "" : body);
-        String script = "window.__nativeApiResponse(" + safeId + "," + status + "," + safeBody + ");";
-        runOnUiThread(() -> dashboardWebView.evaluateJavascript(script, null));
+        StringBuilder script = new StringBuilder(safeId.length() + safeBody.length() + 48);
+        script.append("window.__nativeApiResponse(")
+                .append(safeId)
+                .append(',')
+                .append(status)
+                .append(',')
+                .append(safeBody)
+                .append(");");
+        String js = script.toString();
+        runOnUiThread(() -> {
+            if (dashboardWebView != null) dashboardWebView.evaluateJavascript(js, null);
+        });
     }
 }
